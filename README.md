@@ -44,7 +44,7 @@ Work in progress. As of this commit:
 | CGA emulation, display side | **Works in simulation** for 40x25 and 80x25 text and 320x200 and 640x200 graphics: colours, blink, cursor, both CGA graphics palettes, the 400-line window. The firmware switches between CGA emulation and high-function display on request. |
 | Video timing from the PGC "state length memory" | Vertical timing follows the registers (480 active lines in high-function mode, 400 centred lines in CGA emulation); horizontal timing is fixed (the firmware's values give the same 640/820 pels in both modes). |
 | FPGA build, original board | **Fits and meets timing**: 5,709 / 7,680 logic cells (74%), 22 / 32 block RAMs, 105 / 107 I/O, 33.6 MHz achieved (nextpnr; icetime 31.8 MHz) vs 25 MHz required. |
-| FPGA build, HDMI board | **Fits and meets timing**: 5,818 / 7,680 logic cells (75%), 22 / 32 block RAMs, 105 / 107 I/O, 33.7 MHz achieved (icetime 31.9 MHz). |
+| FPGA build, HDMI board | **Fits and meets timing**: 5,757 / 7,680 logic cells (74%), 22 / 32 block RAMs, 105 / 107 I/O, 35.3 MHz achieved (icetime 33.8 MHz). |
 | TTL (RGBI) connector | Held idle (all low, no sync): the PGC's 30 kHz timing is unsafe for 15 kHz CGA monitors. See [Video outputs and monitor safety](#video-outputs-and-monitor-safety). |
 | Real hardware | **Not yet tested on a board.** |
 | IBM diagnostics | Not yet run. MAME's PGC emulation fails them; passing them is a goal. |
@@ -60,7 +60,8 @@ All commands are run in `verilog/`.
   [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build) works, as do
   the YoWASP Python packages (`pip install yowasp-yosys yowasp-nextpnr-ice40`,
   then pass `YOSYS=yowasp-yosys NEXTPNR=yowasp-nextpnr-ice40`).
-* Simulation: Verilator 5 (tested with 5.020) and a C++ compiler.
+* Simulation: Verilator 5 (tested with 5.020) and a C++ compiler; Icarus
+  Verilog for `test-hdmi`.
 * `git` and network access the first time (the CPU core is fetched, see below).
 * Optional: Python 3 with `unicorn` for the firmware tracer (`pgc_trace.py`).
 
@@ -105,6 +106,8 @@ outputs) and `pgc_sim_fb.pgm` (the raw framebuffer) into `pgc_build/`.
 make -f pgc.mk BOARD=hdmi                       # pgc_build/pgc_top_hdmi.bin
 make -f pgc.mk BOARD=hdmi multiboot HDMI_GG=/path/to/graphics-gremlin-hdmi/verilog
 make -f pgc.mk BOARD=hdmi prog HDMI_GG=...      # then prog-fw as above
+make -f pgc.mk BOARD=hdmi HDMI_DITHER=0         # optional: no dithering on HDMI
+make -f pgc.mk test-hdmi                        # check the HDMI colour output
 ```
 
 The [HDMI board](https://github.com/yeokm1/graphics-gremlin-hdmi) replaces the
@@ -115,11 +118,32 @@ used with a different top-level option (`-DPGC_HDMI`) and pin file
 
 * The **VGA connector** shows the full PGC palette, as on the original board.
 * The **HDMI connector** gets the same 640x480 picture at the PGC's native
-  timing with a 25 MHz pixel clock, but the board feeds the TFP410 with only
-  five colour lines. Per its schematic (rev 2.4) each channel gets four levels
-  (00, 40, B0, F0) and red/blue share one intensity bit, which is exact for the
-  16 CGA colours but only 32 colours in all. `pgc_hdmiport.v` quantizes the
-  12-bit LUT output to that (checked: all 16 CGA colours map exactly).
+  timing with a 25 MHz pixel clock. Colour is limited by the board, not the
+  logic: the FPGA reaches the TFP410 through only five colour lines, and per
+  the board's schematic (rev 2.4) the other 19 of the transmitter's 24 data
+  inputs are tied to ground (its configuration pins are strapped too). So
+  each pixel can only be one of 32 colours: four levels per channel (00, 40,
+  B0, F0) with red and blue sharing one intensity bit. **True 12-bit colour
+  per pixel is not possible on this board's HDMI port.**
+* To show the PGC's full range anyway, `pgc_hdmiport.v` uses **ordered
+  dithering**. The native levels stand for the 4-bit values 0, 5, 10 and 15,
+  exactly the CGA levels, so every CGA colour stays solid. Every other value
+  is drawn as a fixed 4x4 Bayer mix of its two neighbouring levels (3, 6, 10
+  or 13 pixels in 16 at the upper level), which averages to all 16 levels per
+  channel, i.e. all 4096 colours, with no frame-to-frame flicker. Where red
+  and blue need different intensity bits, the two channels take turns in a
+  checkerboard. `make -f pgc.mk test-hdmi` checks this (CGA colours solid and
+  exact, every level within 1/32 of its target) and renders a chart of all
+  4096 colours:
+
+  ![All 4096 PGC colours: exact (VGA, left) and as sent to the HDMI port with dithering (right)](images/pgc_hdmi_chart.png)
+
+  The remaining limits are physical: the brightest level is F0 rather than FF
+  (the low four bits are grounded), the steps between native levels are
+  uneven, and some colours cannot be made at all because of the shared
+  intensity bit. For example, a dark blue needs blue at 40, which also turns
+  red's 40 on. Build with `HDMI_DITHER=0` for plain rounding to the nearest
+  of the 32 colours instead.
 * Multiboot: the HDMI project's images 0-2 (MDA 70Hz, CGA 70Hz, CGA 60Hz) are
   built from a checkout of that project (`HDMI_GG`) and the PGC replaces its
   image 3 (the CGA overscan debug mode), again selected with switches 3 and 4
@@ -171,7 +195,7 @@ mode. What each connector carries with the PGC bitstream selected:
 | Connector | Original Graphics Gremlin | Graphics Gremlin HDMI |
 |---|---|---|
 | VGA (DE15) | PGC picture, full 4096-colour palette, 30.49 kHz / 60 Hz, negative syncs | same |
-| HDMI | (none) | PGC picture through the TFP410, quantized to the board's 32 colours |
+| HDMI | (none) | PGC picture through the TFP410: the board's 32 colours, dithered to approximate all 4096 |
 | TTL RGBI (DE9, J4) | **idle: every pin held low, no sync, black** | (connector removed on this board) |
 | Composite RCA (J3) and J6 (5155 internal monitor header) | the VGA **green** channel, no sync: **do not connect a composite monitor** | same |
 
@@ -433,7 +457,7 @@ as the original Makefile already does):
 | `mda_top` (original) | 739 / 7680 | 8 / 32 | 100 MHz |
 | z8086 alone | 3,703 / 7680 | 3 / 32 | 34.5 MHz |
 | `pgc_top` (original board) | 5,709 / 7680 | 22 / 32 | 33.6 MHz (25 MHz needed) |
-| `pgc_top` with `-DPGC_HDMI` (HDMI board) | 5,818 / 7680 | 22 / 32 | 33.7 MHz |
+| `pgc_top` with `-DPGC_HDMI` (HDMI board) | 5,757 / 7680 | 22 / 32 | 35.3 MHz |
 
 The PGC does not fit the official 3,520-cell HX4K configuration; it relies on
 the full 7,680-cell array of the HX4K/HX8K die.
@@ -451,7 +475,8 @@ All new files; nothing original is modified (the original `README.md` is now
 | `verilog/pgc_host.v` | ISA side: communication area, emulator RAM, CGA register capture, 3DA |
 | `verilog/pgc_sram.v` | SRAM arbiter and pin timing |
 | `verilog/pgc_video.v` | timing, line prefetch, LUT, DAC |
-| `verilog/pgc_hdmiport.v` | TFP410 output and colour quantizer for the HDMI board |
+| `verilog/pgc_hdmiport.v` | TFP410 output for the HDMI board: ordered dithering to its 32 colours |
+| `verilog/pgc_hdmiport_tb.v` | Icarus Verilog test of the HDMI colour output (`make -f pgc.mk test-hdmi`) |
 | `verilog/pgc_flash.v` | copies the firmware from SPI flash to SRAM at power-up |
 | `verilog/pgc_ram.v` | block-RAM building blocks, character ROM |
 | `verilog/pgc_mkfont.py` | builds the character generator from U25, or from the line-doubled `cga.hex` |
@@ -463,7 +488,7 @@ All new files; nothing original is modified (the original `README.md` is now
 | `verilog/pgc_hdmi.pcf` | the same for the HDMI board (TFP410 pins instead of RGBI) |
 | `verilog/.gitignore` | keeps `pgc_build/` and `pgc_roms/` out of git |
 | `pgc_docs/` | logic diagram transcriptions (processor, emulator, memory cards) |
-| `images/pgc_sim_scene.png`, `images/pgc_sim_cga.png` | simulated output shown above |
+| `images/pgc_sim_scene.png`, `images/pgc_sim_cga.png`, `images/pgc_hdmi_chart.png` | simulated output shown above |
 
 ## Simulation
 

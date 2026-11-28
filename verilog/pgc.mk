@@ -16,6 +16,8 @@
 #         pgc_hdmi.pcf, -DPGC_HDMI -> pgc_top_hdmi.bin. Its multiboot image
 #         takes the other three bitstreams (MDA 70Hz, CGA 70Hz, CGA 60Hz) from a
 #         checkout of that project: HDMI_GG=/path/to/graphics-gremlin-hdmi/verilog
+#         HDMI_DITHER=0 turns off the ordered dithering of the HDMI output
+#         (nearest of the board's 32 colours instead)
 #
 # The PGC firmware ROMs are IBM copyright and are NOT in this repository.
 # Put 6137323.u44 and 6137322.u43 (1984 firmware) in $(PGC_ROMS), and
@@ -54,10 +56,11 @@ DEVICE      = hx8k
 PACKAGE     = tq144:4k
 
 BOARD      ?= vga
+HDMI_DITHER ?= 1
 ifeq ($(BOARD),hdmi)
 PGC_IMG     = pgc_top_hdmi
 PGC_PCF     = pgc_hdmi.pcf
-PGC_DEFS    = -DPGC_HDMI
+PGC_DEFS    = -DPGC_HDMI $(if $(filter 0,$(HDMI_DITHER)),-DPGC_HDMI_NODITHER,)
 HDMI_GG    ?= ../../graphics-gremlin-hdmi/verilog
 MULTI_IMAGES = $(addprefix $(HDMI_GG)/build/,mda70_top.bin cga70_top.bin cga_top.bin)
 MULTI_OUT   = isavideo_pgc_hdmi.binm
@@ -77,7 +80,7 @@ PGC_SOURCES = pgc_top.v pgc_hdmiport.v $(PGC_CORE_SOURCES)
 
 ORIG_IMAGES = mda70_top mda_top cga_top
 
-.PHONY: all z8086 sim run-sim multiboot prog prog-fw clean-pgc
+.PHONY: all z8086 sim run-sim multiboot prog prog-fw test-hdmi clean-pgc
 
 all: $(PGC_ODIR)/$(PGC_IMG).bin $(PGC_ODIR)/$(PGC_IMG).rpt
 
@@ -167,6 +170,15 @@ $(PGC_ODIR)/obj_dir/Vpgc_core: $(PGC_CORE_SOURCES) pgc_sim.cpp $(Z8086_DIR)/.pat
 
 run-sim: sim $(PGC_ODIR)/pgc_fw.bin
 	cd $(PGC_ODIR) && ./obj_dir/Vpgc_core --fw pgc_fw.bin $(SIM_ARGS)
+
+# HDMI board output stage: dithering / colour checks and a 4096-colour chart
+# (pgc_build/pgc_hdmi_chart.ppm), with Icarus Verilog
+IVERILOG   ?= iverilog
+VVP        ?= vvp
+
+test-hdmi: pgc_hdmiport.v pgc_hdmiport_tb.v
+	mkdir -p $(PGC_ODIR)
+	cd $(PGC_ODIR) && $(IVERILOG) -g2012 -o hdmiport_tb ../pgc_hdmiport_tb.v ../pgc_hdmiport.v && $(VVP) -n hdmiport_tb
 
 clean-pgc:
 	rm -rf $(PGC_ODIR)

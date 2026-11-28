@@ -182,7 +182,11 @@ module pgc_top(
     assign vga_vsync = pgc_vsync;
 
 `ifdef PGC_HDMI
-    pgc_hdmiport hdmi (
+`ifdef PGC_HDMI_NODITHER
+    pgc_hdmiport #(.DITHER(0)) hdmi (
+`else
+    pgc_hdmiport #(.DITHER(1)) hdmi (
+`endif
         .clk(clk),
         .r(pix_r), .g(pix_g), .b(pix_b), .de(pix_de),
         .hsync(pgc_hsync), .vsync(pgc_vsync),
