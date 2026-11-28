@@ -5,8 +5,11 @@
 // IBM 8088 firmware into SRAM). Pin constraints: pgc.pcf.
 //
 // Two boards are supported from this one file:
-//   * the original Graphics Gremlin (pins: pgc.pcf), with the RGBI
-//     connector driven idle;
+//   * the original Graphics Gremlin (pins: pgc.pcf). The TTL (RGBI)
+//     connector is held idle: no sync and black, because the PGC's
+//     30.49 kHz timing must not reach a 15.7 kHz CGA (or 18.4 kHz MDA)
+//     monitor. The composite jack and J6 carry the VGA green channel (same
+//     op-amp, U6C), so no composite monitor should be connected either;
 //   * the Graphics Gremlin HDMI board (github.com/yeokm1/graphics-gremlin-hdmi,
 //     pins: pgc_hdmi.pcf), built with -DPGC_HDMI: the RGBI pins become the
 //     TFP410 DVI transmitter interface (see pgc_hdmiport.v).
@@ -189,10 +192,24 @@ module pgc_top(
         .hdmi_clk(hdmi_clk)
     );
 `else
-    // The PGC has no digital (RGBI) output; keep that connector quiet.
-    assign hsync = pgc_hsync;
-    assign vsync = pgc_vsync;
+    // TTL (RGBI) connector J4: deliberately idle.
+    //
+    // J4 is driven through U3 (74ALVC164245, B side at 5V); vid_en_l is its
+    // active-low output enable (2OE). The monitors made for this connector
+    // (IBM 5153 CGA, 15.7 kHz; IBM 5151 MDA, 18.4 kHz) are fixed-frequency
+    // CRTs, and the PGC's 30.49 kHz horizontal sync is far outside what they
+    // accept: a wrong horizontal rate can overstress a monitor's horizontal
+    // output stage, so it must never reach this connector. The real PGC had
+    // no TTL output either (its 5175 monitor is analog, and its CGA emulation
+    // also ran at 30 kHz on that monitor).
+    //
+    // All J4 outputs are therefore held low with the buffer enabled, so the
+    // levels are defined (not floating): no sync pulses at all and black
+    // video. A CGA or MDA monitor sees the same thing as an idle card and
+    // free-runs at its own frequency.
     assign vid_en_l = 1'b0;
+    assign hsync = 1'b0;
+    assign vsync = 1'b0;
     assign d_r = 1'b0;
     assign d_g = 1'b0;
     assign d_b = 1'b0;

@@ -45,6 +45,7 @@ Work in progress. As of this commit:
 | Video timing from the PGC "state length memory" | Vertical timing follows the registers (480 active lines in high-function mode, 400 centred lines in CGA emulation); horizontal timing is fixed (the firmware's values give the same 640/820 pels in both modes). |
 | FPGA build, original board | **Fits and meets timing**: 5,709 / 7,680 logic cells (74%), 22 / 32 block RAMs, 105 / 107 I/O, 33.6 MHz achieved (nextpnr; icetime 31.8 MHz) vs 25 MHz required. |
 | FPGA build, HDMI board | **Fits and meets timing**: 5,818 / 7,680 logic cells (75%), 22 / 32 block RAMs, 105 / 107 I/O, 33.7 MHz achieved (icetime 31.9 MHz). |
+| TTL (RGBI) connector | Held idle (all low, no sync): the PGC's 30 kHz timing is unsafe for 15 kHz CGA monitors. See [Video outputs and monitor safety](#video-outputs-and-monitor-safety). |
 | Real hardware | **Not yet tested on a board.** |
 | IBM diagnostics | Not yet run. MAME's PGC emulation fails them; passing them is a goal. |
 
@@ -158,6 +159,53 @@ used with a different top-level option (`-DPGC_HDMI`) and pin file
 | 3, 4 | (bitstream select) | both closed = PGC |
 
 Switch 1 is the real card's jumper W1, which the firmware reads (bit 7 of 38001).
+
+### Video outputs and monitor safety
+
+The PGC is a 30.49 kHz / 60 Hz, 640x480 analog-RGB display (IBM 5175
+monitor), and so is everything this bitstream generates, **including its CGA
+emulation**: the real PGC showed CGA software at 30 kHz on the 5175, and so
+does this one (400 lines centred in the 480-line raster). There is no 15 kHz
+mode. What each connector carries with the PGC bitstream selected:
+
+| Connector | Original Graphics Gremlin | Graphics Gremlin HDMI |
+|---|---|---|
+| VGA (DE15) | PGC picture, full 4096-colour palette, 30.49 kHz / 60 Hz, negative syncs | same |
+| HDMI | (none) | PGC picture through the TFP410, quantized to the board's 32 colours |
+| TTL RGBI (DE9, J4) | **idle: every pin held low, no sync, black** | (connector removed on this board) |
+| Composite RCA (J3) and J6 (5155 internal monitor header) | the VGA **green** channel, no sync: **do not connect a composite monitor** | same |
+
+**How the TTL connector works.** On the original board the FPGA drives J4
+through the second half of U3, a 74ALVC164245 3.3V-to-5V level shifter whose
+active-low output enable (2OE) is the FPGA's `vid_en_l` pin. The pinout is the
+usual IBM one: 1 ground, 2 secondary red through R12 (100 ohm; ground on a CGA
+monitor), 3/4/5 red/green/blue, 6 intensity (or secondary green), 7 MDA video
+(or secondary blue), 8 HSYNC, 9 VSYNC. The original CGA bitstream drives RGBI
+and 15.7 kHz syncs there for an IBM 5153 (or compatible), and the MDA bitstream
+18.4 kHz signals for an IBM 5151.
+
+**Why the PGC bitstream does not use it.** Those monitors are fixed-frequency
+CRTs. Feeding a 15.7 kHz CGA monitor (or an 18.4 kHz MDA monitor) a 30.49 kHz
+horizontal sync is far out of specification and can overstress its horizontal
+deflection / output stage, so the PGC timing must never reach J4. `pgc_top.v`
+therefore keeps U3's buffer enabled and drives all eight J4 outputs low: the
+monitor sees well-defined levels, no sync pulses and black, the same as an
+idle card, and its own oscillators free-run at their native frequency. (Early
+versions of this port drove the PGC sync onto J4; that is fixed.) Producing a
+real 15 kHz CGA picture on J4 would need a separate CGA-timed renderer; for a
+CGA monitor use the original CGA bitstream (switch 3 closed, switch 4 open)
+instead of the PGC.
+
+**Composite jack and J6.** On this board the composite RCA jack and pin 3 of
+J6 are driven by the same op-amp (U6C) as the VGA green output, through their
+own 75 ohm resistors, so they cannot be switched off separately from VGA
+green. With the PGC selected they carry the green channel of a 30.49 kHz
+picture with no sync; its black level sits at 0 V, where a composite monitor
+expects sync tips, so a composite monitor (or the IBM 5155's internal monitor
+on J6) could take the 30 kHz blanking intervals for sync. Leave nothing
+connected to the RCA jack or J6 while the PGC bitstream is selected. The
+original Graphics Gremlin's VGA modes behave the same way (its README: VGA
+and composite cannot be used at the same time).
 
 ## How it works
 
