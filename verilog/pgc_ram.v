@@ -34,6 +34,20 @@ module pgc_spram #(
     end
 endmodule
 
+// CGA emulator character generator: 4096 x 8 ROM with registered read,
+// initialized from pgc_font.hex (made by pgc_mkfont.py in the build
+// directory, where Yosys and the simulator run).
+module pgc_fontrom (
+    input clk,
+    input [11:0] addr,
+    output reg [7:0] rdata
+);
+    reg [7:0] mem [0:4095];
+    initial $readmemh("pgc_font.hex", mem);
+    always @(posedge clk)
+        rdata <= mem[addr];
+endmodule
+
 // Simple dual port: one write port, one registered read port, same clock.
 module pgc_sdpram #(
     parameter AW = 11,

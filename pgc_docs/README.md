@@ -50,13 +50,19 @@ Checked against the firmware and used in the FPGA design:
 * the host 3Dx register capture into local RAM (0x3D8, 0x3E0 + index);
 * the MODE register latching address bits (write mode and BOARDEN);
 * the 38001 status bits (emulator jumper D7, EM0H D4), which decide whether
-  the firmware enables CGA emulation.
+  the firmware enables CGA emulation;
+* the emulator card: emulator RAM organisation and banks, FUNCTION /
+  STARTADD / CURSOR formats, character ROM addressing, attribute logic and
+  the PEL bus values. The FPGA renderer built from them shows CGA text and
+  graphics correctly with the firmware's own palette;
+* the vertical state length registers (states 6, 7, 1 active).
 
 Not yet checked or used:
 
-* the video timing generator details (U27 sequencer, U32 decode);
-* the emulator card display path (no renderer in the FPGA yet);
-* nibble write enables, display memory board select, and the FPLA / FPLS
-  equations, which are modelled from behaviour.
+* the horizontal states, the U27 sequencer preset and the U32 decode;
+* the emulator card's 82S153 sequencing (fetch slots, counter stepping), the
+  cursor-address quirk, and CPU/display contention;
+* nibble write enables, display memory board select, and the memory card's
+  FPLA / FPLS equations, which are modelled from behaviour.
 
 Corrections found so far are noted in the main [README](../README.md).

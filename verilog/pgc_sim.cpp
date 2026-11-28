@@ -16,13 +16,14 @@
 //
 // Usage: Vpgc_core --fw pgc_fw.bin [--cmd "ascii commands"]... [--out prefix]
 //                  [--max-boot-cycles N] [--settle-frames N] [--progress N]
-//                  [--emu] [--hf]
+//                  [--emu] [--hf] [--cga-mode 1|3|4|6]
 //
 // This work is licensed under the Creative Commons Attribution-ShareAlike 4.0
 // International License, like the rest of the Graphics Gremlin.
 
 #include "Vpgc_core.h"
 #include "verilated.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -120,11 +121,35 @@ static void half(int clk) {
     flash_step();
 }
 
+// PGC_TRAP=addr [PGC_TRAP_AFTER=cycles]: dump the last CPU bus addresses the
+// first time the CPU writes this address (2KB RAM mirror folded), e.g.
+// 0x2830C to find who rewrites the display request flag.
+static uint32_t trap_addr = 0xFFFFFFFF;
+static bool trap_done = false;
+static uint32_t ring[128];
+static int ring_n = 0;
+static uint32_t last_ad = 0xFFFFFFFF;
+static uint64_t trap_after = 6000000;
+
 static void tick() {
     half(1);
     half(0);
     cycles++;
     video_sample();
+    if (trap_addr != 0xFFFFFFFF && !trap_done && cycles > trap_after) {
+        uint32_t ad = top->dbg_cpu_addr;
+        if (ad != last_ad) {
+            ring[ring_n++ & 127] = ad;
+            last_ad = ad;
+        }
+        if (top->dbg_lb_write && (top->dbg_lb_addr & 0xFF7FF) == trap_addr) {
+            trap_done = true;
+            printf("[%10llu] trap: CPU writes %02X to %05X; previous bus addresses:\n",
+                   (unsigned long long)cycles, top->dbg_lb_wdata, top->dbg_lb_addr);
+            for (int i = 0; i < 128; i++) printf(" %05X", ring[(ring_n + i) & 127]);
+            printf("\n");
+        }
+    }
 }
 
 static void run(uint64_t n) {
@@ -195,6 +220,71 @@ static bool fifo_drain(uint64_t timeout) {
     return false;
 }
 
+// ---------------------------------------------------------------- CGA host
+// Program the emulated CGA like the IBM PC BIOS does for a video mode, then
+// fill the screen with a test pattern.
+static void cga_mode_set(int mode) {
+    // 6845 values from the IBM PC BIOS (40x25, 80x25, graphics)
+    static const uint8_t crtc40[16] = {0x38, 0x28, 0x2D, 0x0A, 0x1F, 0x06, 0x19, 0x1C,
+                                       0x02, 0x07, 0x06, 0x07, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t crtc80[16] = {0x71, 0x50, 0x5A, 0x0A, 0x1F, 0x06, 0x19, 0x1C,
+                                       0x02, 0x07, 0x06, 0x07, 0x00, 0x00, 0x00, 0x00};
+    static const uint8_t crtcgr[16] = {0x38, 0x28, 0x2D, 0x0A, 0x7F, 0x06, 0x64, 0x70,
+                                       0x02, 0x01, 0x06, 0x07, 0x00, 0x00, 0x00, 0x00};
+    const uint8_t *crtc = mode == 3 ? crtc80 : (mode >= 4 ? crtcgr : crtc40);
+    uint8_t m3d8 = mode == 1 ? 0x28 : mode == 3 ? 0x29 : mode == 4 ? 0x2A : 0x1E;
+    uint8_t m3d9 = mode == 6 ? 0x0F : 0x30;
+    iow(0x3D8, m3d8 & ~0x08);           // video off while reprogramming
+    for (int r = 0; r < 16; r++) {
+        iow(0x3D4, r);
+        iow(0x3D5, crtc[r]);
+    }
+    if (mode < 4) {                      // cursor at row 23, column 10
+        int cpos = 23 * (mode == 3 ? 80 : 40) + 10;
+        iow(0x3D4, 14); iow(0x3D5, cpos >> 8);
+        iow(0x3D4, 15); iow(0x3D5, cpos & 0xFF);
+    }
+    // Screen contents
+    if (mode < 4) {
+        int cols = mode == 3 ? 80 : 40;
+        auto put = [&](int row, int col, uint8_t ch, uint8_t at) {
+            uint32_t a = 0xB8000 + 2 * (row * cols + col);
+            memw(a, ch);
+            memw(a + 1, at);
+        };
+        for (int r = 0; r < 25; r++)
+            for (int c = 0; c < cols; c++) put(r, c, ' ', 0x07);
+        const char *title = mode == 3 ? " PGC Gremlin - CGA emulation, 80x25 text " : " PGC Gremlin 40x25 ";
+        for (int i = 0; title[i]; i++) put(0, i, title[i], 0x1F);
+        for (int bg = 0; bg < 8; bg++)  // all foregrounds on each background
+            for (int fg = 0; fg < 16; fg++) {
+                put(2 + bg, 2 * fg, 'A' + fg, (bg << 4) | fg);
+                put(2 + bg, 2 * fg + 1, 0xDB, (bg << 4) | fg);
+            }
+        const char *bl = "blinking";
+        for (int i = 0; bl[i]; i++) put(11, i, bl[i], 0x8E);
+        for (int ch = 0; ch < 256; ch++)      // character set
+            put(13 + ch / cols, ch % cols, ch, 0x0F);
+    } else {
+        // Graphics: 100 rows of 80 bytes in each bank (even / odd lines)
+        for (int y = 0; y < 200; y++) {
+            uint32_t a = 0xB8000 + (y & 1) * 0x2000 + (y >> 1) * 80;
+            for (int x = 0; x < 80; x++) {
+                uint8_t b;
+                if (y < 40) b = mode == 4 ? 0x1B : 0xAA;              // 0,1,2,3 / stripes
+                else if (y < 80) b = ((x >> 2) & 3) * 0x55;           // colour bars
+                else if (y < 120) b = (x == 0 || x == 79) ? 0xFF : 0x00;
+                else b = ((y >> 3) ^ (x >> 1)) & 1 ? 0xFF : 0x00;    // checkerboard
+                memw(a + x, b);
+            }
+        }
+    }
+    iow(0x3D9, m3d9);
+    iow(0x3D8, m3d8);
+    printf("[%10llu] host: CGA mode %d set up (3D8=%02X 3D9=%02X)\n", (unsigned long long)cycles,
+           mode, m3d8, m3d9);
+}
+
 // ---------------------------------------------------------------- output
 static void save_ppm(const char *name, const std::vector<uint8_t> &rgb) {
     FILE *f = fopen(name, "wb");
@@ -221,6 +311,7 @@ int main(int argc, char **argv) {
     int progress = 0;
     bool hf = false;
     bool emu = false;
+    int cga_mode = 0;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--fw" && i + 1 < argc) fw = argv[++i];
@@ -231,6 +322,7 @@ int main(int argc, char **argv) {
         else if (a == "--progress" && i + 1 < argc) progress = atoi(argv[++i]);
         else if (a == "--hf") hf = true;
         else if (a == "--emu") emu = true;
+        else if (a == "--cga-mode" && i + 1 < argc) { cga_mode = atoi(argv[++i]); emu = true; }
     }
 
     FILE *f = fopen(fw.c_str(), "rb");
@@ -239,6 +331,8 @@ int main(int argc, char **argv) {
     fclose(f);
     printf("firmware: %zu bytes from %s at flash 0x%06X\n", n, fw.c_str(), FW_FLASH_ADDR);
 
+    if (getenv("PGC_TRAP")) trap_addr = strtoul(getenv("PGC_TRAP"), 0, 0);
+    if (getenv("PGC_TRAP_AFTER")) trap_after = strtoull(getenv("PGC_TRAP_AFTER"), 0, 0);
     top = new Vpgc_core;
     bus_idle();
     top->bus_a = 0;
@@ -274,34 +368,52 @@ int main(int argc, char **argv) {
            memr(COMM + 0x30C) & 0xFF, memr(COMM + 0x30D) & 0xFF);
     bool post_ok = st[0] == 0xA5 && st[1] == 0x5A && st[2] == 0x55 && st[3] == 0xAA;
 
-    // Let the firmware settle into its command loop
-    run(2000000);
+    // Wait for the firmware to finish initializing (it clears the screen and
+    // sets its display mode after the self test; the version bytes at
+    // C63F8/9 are written near the end), then let it settle.
+    {
+        uint64_t t0 = cycles;
+        while (memr(COMM + 0x3F8) != 0x03 && cycles - t0 < 50000000) run(100000);
+        printf("[%10llu] firmware initialized (version %02X %02X, display C630C/D = %02X %02X)\n",
+               (unsigned long long)cycles, memr(COMM + 0x3F8) & 0xFF, memr(COMM + 0x3F9) & 0xFF,
+               memr(COMM + 0x30C) & 0xFF, memr(COMM + 0x30D) & 0xFF);
+    }
+    // Handshake: the firmware only drains the command FIFO once its main loop
+    // runs, so send "CA " (select ASCII commands) and wait for it.
+    if (!fifo_send("CA ", 100000000) || !fifo_drain(200000000))
+        printf("ERROR: firmware did not start consuming commands\n");
+    else
+        printf("[%10llu] firmware main loop running (FIFO drained)\n", (unsigned long long)cycles);
 
     // Display request (C630C): 0 = high-function graphics, 1 = CGA emulation.
     // The firmware boots in CGA emulation and acknowledges in C630D.
     if (hf) {
         memw(COMM + 0x30C, 0);
+        printf("[%10llu] wrote C630C = 0, read back %02X\n", (unsigned long long)cycles,
+               memr(COMM + 0x30C) & 0xFF);
         uint64_t t0 = cycles;
-        int samples = 0;
-        while (memr(COMM + 0x30D) != 0 && cycles - t0 < 150000000) {
-            if (getenv("PGC_SAMPLE_PC") && samples < 3) {
-                // Collect code fetch addresses (ROM range) to find a stuck loop
-                std::vector<int> hist(0x10000, 0);
-                for (int k = 0; k < 20000; k++) {
-                    run(1);
-                    uint32_t ad = top->dbg_cpu_addr;
-                    if (ad < 0x10000) hist[ad]++;
-                }
-                printf("  code fetch addresses:");
-                for (int k = 0; k < 0x10000; k++) if (hist[k] > 20) printf(" %05X", k);
-                printf("\n");
-                samples++;
-            } else {
-                run(20000);
+        // PGC_SAMPLE_PC=1: histogram of code fetch addresses (ROM range, 64-byte
+        // buckets) while waiting, to find where the firmware spends its time.
+        bool sample = getenv("PGC_SAMPLE_PC") != nullptr;
+        std::vector<uint64_t> hist(0x10000 / 64, 0);
+        while (memr(COMM + 0x30D) != 0 && cycles - t0 < 20000000) {
+            for (int k = 0; k < 20000; k++) {
+                run(1);
+                if (sample && top->dbg_cpu_addr < 0x10000) hist[top->dbg_cpu_addr / 64]++;
             }
         }
-        printf("[%10llu] display request 0 (high-function): acknowledge C630D = %02X\n",
-               (unsigned long long)cycles, memr(COMM + 0x30D) & 0xFF);
+        if (sample) {
+            std::vector<std::pair<uint64_t, int>> v;
+            for (int k = 0; k < (int)hist.size(); k++) if (hist[k]) v.push_back({hist[k], k});
+            std::sort(v.rbegin(), v.rend());
+            printf("  hottest code (linear address buckets of 64 bytes, fetch cycles):\n");
+            for (size_t k = 0; k < v.size() && k < 25; k++)
+                printf("    %05X-%05X %llu\n", v[k].second * 64, v[k].second * 64 + 63,
+                       (unsigned long long)v[k].first);
+        }
+        printf("[%10llu] display request 0 (high-function): C630B/C/D = %02X %02X %02X\n",
+               (unsigned long long)cycles, memr(COMM + 0x30B) & 0xFF, memr(COMM + 0x30C) & 0xFF,
+               memr(COMM + 0x30D) & 0xFF);
     }
 
     // CGA emulator host path: emulator RAM at B8000 and the register shadows
@@ -328,6 +440,9 @@ int main(int argc, char **argv) {
                c0 & 0xFF, c1 & 0xFF, c2 & 0xFF, r0e & 0xFF, r0f & 0xFF, m8 & 0xFF, m9 & 0xFF,
                st3da & 0xFF, cga_ok ? "ok" : "MISMATCH");
     }
+
+    if (cga_mode)
+        cga_mode_set(cga_mode);
 
     bool cmd_ok = true;
     for (auto &c : cmds) {

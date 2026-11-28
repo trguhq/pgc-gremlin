@@ -169,7 +169,10 @@ module pgc_top(
         .emu_enable(switch3),
         .comm_alt(switch2),
         .cpu_running(),
-        .dbg_cpu_addr()
+        .dbg_cpu_addr(),
+        .dbg_lb_addr(),
+        .dbg_lb_write(),
+        .dbg_lb_wdata()
     );
 
     assign vga_hsync = pgc_hsync;

@@ -22,6 +22,14 @@ simulation), drawing `CLEARS`, `CIRCLE`, `RECT`, a filled circle and `TEXT`
 sent through the PGC's command FIFO, captured from the simulated VGA output
 pins after the PGC look-up table.*
 
+![CGA emulation: 40x25 and 80x25 text, 320x200 and 640x200 graphics](images/pgc_sim_cga.png)
+
+*CGA emulation, also captured from the simulated VGA pins: the host programs
+the emulated CGA exactly as the PC BIOS does (6845 registers, 3D8/3D9) and
+writes B8000; the IBM firmware picks that up and programs the emulator, which
+renders through IBM's 8x16 character ROM and the firmware's own palette.
+Clockwise from top left: modes 1 (40x25), 3 (80x25), 6 (640x200), 4 (320x200).*
+
 ## Status
 
 Work in progress. As of this commit:
@@ -33,10 +41,10 @@ Work in progress. As of this commit:
 | Hardware model | Follows the processor/memory/emulator card **logic diagrams**, not MAME (see [Findings](#findings-from-the-logic-diagrams-and-firmware)). |
 | Vertical-retrace interrupt, TEST pin | Implemented. Required fixing an interrupt bug in the z8086 CPU core (see below). |
 | CGA emulation, host side | B8000-BFFFF emulator RAM, 3D0-3DF register capture into PGC RAM, 3DA status: **implemented and tested in simulation**. |
-| CGA emulation, display side | **Not yet.** With the emulator jumper on, the firmware boots into CGA emulation mode; the emulator renderer is the next big piece, and there is an open issue (below). |
-| Video timing from the PGC "state length memory" | Values decoded from the schematic and used as fixed native timing (820x508, 25 MHz, 30.49 kHz / 60 Hz); not yet driven live from the registers. |
-| FPGA build, original board | **Fits and meets timing**: 5,030 / 7,680 logic cells (65%), 13 / 32 block RAMs, 105 / 107 I/O, 33.6 MHz achieved (nextpnr; icetime 31.5 MHz) vs 25 MHz required. |
-| FPGA build, HDMI board | **Fits and meets timing**: 5,142 / 7,680 logic cells (66%), 13 / 32 block RAMs, 105 / 107 I/O, 35.6 MHz achieved (icetime 33.8 MHz). |
+| CGA emulation, display side | **Works in simulation** for 40x25 and 80x25 text and 320x200 and 640x200 graphics: colours, blink, cursor, both CGA graphics palettes, the 400-line window. The firmware switches between CGA emulation and high-function display on request. |
+| Video timing from the PGC "state length memory" | Vertical timing follows the registers (480 active lines in high-function mode, 400 centred lines in CGA emulation); horizontal timing is fixed (the firmware's values give the same 640/820 pels in both modes). |
+| FPGA build, original board | **Fits and meets timing**: 5,709 / 7,680 logic cells (74%), 22 / 32 block RAMs, 105 / 107 I/O, 33.6 MHz achieved (nextpnr; icetime 31.8 MHz) vs 25 MHz required. |
+| FPGA build, HDMI board | **Fits and meets timing**: 5,818 / 7,680 logic cells (75%), 22 / 32 block RAMs, 105 / 107 I/O, 33.7 MHz achieved (icetime 31.9 MHz). |
 | Real hardware | **Not yet tested on a board.** |
 | IBM diagnostics | Not yet run. MAME's PGC emulation fails them; passing them is a goal. |
 
@@ -64,7 +72,7 @@ You need the two 1984 ROMs, and optionally the emulator character ROM:
 |---|---|---|---|---|
 | `6137323.u44` | U44 | 32KB | `f564f342` | firmware, 8088 addresses 00000-07FFF |
 | `6137322.u43` | U43 | 32KB | `5e6cc82f` | firmware, 8088 addresses 08000-0FFFF |
-| `6137560.u25` | U25 | 4KB | `1e908603` | 8x16 character generator for the CGA emulator (not used yet) |
+| `6137560.u25` | U25 | 4KB | `1e908603` | 8x16 character generator for the CGA emulator (optional: without it the build uses the original Gremlin's 8x8 CGA font with doubled lines) |
 
 The two firmware CRCs match MAME's `ibm_6137323_pgc_card_27256.bin` and
 `ibm_6137322_pgc_card_27256.bin` (the "1984" BIOS of MAME's `pgc` device).
@@ -145,7 +153,7 @@ used with a different top-level option (`-DPGC_HDMI`) and pin file
 
 | Switch | Open | Closed |
 |---|---|---|
-| 1 | CGA emulator off: no B8000 / 3Dx decode, and the firmware stays in high-function mode. **Use this for now**, and always when another CGA/EGA/VGA card is installed | CGA emulator on (the firmware then boots into CGA emulation display mode, whose renderer is not implemented yet) |
+| 1 | CGA emulator off: no B8000 / 3Dx decode, and the firmware stays in high-function mode. Use this when another CGA/EGA/VGA card is installed | CGA emulator on: the firmware boots into CGA emulation (like the real card) until the host requests high-function display (C630C = 0) |
 | 2 | communication area at C6000 | communication area at C6400 |
 | 3, 4 | (bitstream select) | both closed = PGC |
 
@@ -209,6 +217,14 @@ hardware and the firmware reprograms the emulator from them.
 * **Video**: each line is prefetched into a two-line block-RAM buffer during
   the previous line, then goes through the LUT to the 6/7/6-bit VGA DAC (and
   the TFP410 on the HDMI board).
+* **CGA emulator**: when FUNCTION bit 1 (EM0H) is 0, the video block fetches
+  40 or 80 words per line from the emulator RAM instead of display memory and
+  renders them like the emulator card: 8x16 character ROM (U25), attributes,
+  blink and cursor for text; the CGA bit-pair shifter for graphics (each CGA
+  line shown twice, odd lines from the 2000h bank). It produces the same PEL
+  values as the real card (text `{0, ~colour, x, x, x}`, graphics
+  `F8 | phase<<2 | pixel`), so the firmware's palette turns them into CGA
+  colours.
 * **Multi-pel write modes** (the PGC's fast area fill): one CPU write becomes
   up to 20 SRAM writes in hardware, stalling the CPU until done. The real card
   enables DRAM banks (RAS) from mode bits M3:M2 and pel lanes from M1:M0; the
@@ -239,7 +255,9 @@ firmware with `pgc_trace.py` and the RTL simulation:
 | 30000 / 30001 | LUT write, index = A8-A1: even byte = R<<4 \| G, odd byte = B |
 | 32000 (even) | **MODE**: latches *address* bits A4-A1 = multi-pel write mode and A5 = BOARDEN (3200A and 32020-3203F are the same register) |
 | 32001 | control: bit 0 CPU BLANK (0 = CPU owns the LUT, display blanked), bits 2:1 nibble write enables, bits 5:4 / 7:6 CPU / display memory board select |
-| 34000 / 34001 / 36001 | emulator FUNCTION / STARTADD / CURSOR |
+| 34000 | emulator FUNCTION: b0 graphics, b1 EM0H (1 = high-function display, 0 = emulator), b2 CPU bank (16KB half), b3 attribute bit 7 = background intensity, b4 blink phase, b5 80-column dot rate |
+| 34001 / 34003 / 34005 / 34007 | emulator start address (high / low + displayed half) and cursor address (high / low), as byte addresses shifted left by one |
+| 36001 | emulator CURSOR: bit n = cursor on character scan lines 2n and 2n+1 (blink is done by the firmware) |
 | 38000 | LUT read: R<<4 \| G |
 | 38001 | LUT read: B in bits 3:0, EM0H in bit 4, emulator jumper W1 in bit 7 |
 | 3C001 | INIT strobe: presets the video timing sequencer (maps nothing) |
@@ -316,6 +334,18 @@ itself. Findings so far:
     emulation mode).
 11. **Scratch use of display memory** never touches x >= 640, so the
     compacted framebuffer is safe (checked with `pgc_trace.py`).
+12. **EM0H (FUNCTION bit 1) selects the picture.** The firmware leaves it at
+    0 in CGA emulation (FUNCTION 20h/30h, bit 4 toggling for blink) and sets
+    it in high-function mode (22h/2Ah).
+13. **CGA emulation timing.** In emulation the firmware writes vertical
+    states `64 2A 02 20 20 C8 64` (computed from the 6845 R4-R7): 400 active
+    lines with 40 extra blank lines above and below, same frame and sync as
+    high-function mode, so the monitor does not resync when switching.
+14. **Start-up takes about 0.32 s** (self test done after about 0.18 s,
+    then the firmware clears the screen and sets its display mode). A display
+    request written before that is overwritten by the firmware's own start-up
+    value, so host software should send a command and wait for it to be
+    consumed first.
 
 ### z8086 interrupt bug (found and fixed here)
 
@@ -354,8 +384,8 @@ as the original Makefile already does):
 | `cga_top` (original) | 970 / 7680 | 10 / 32 | 80 MHz |
 | `mda_top` (original) | 739 / 7680 | 8 / 32 | 100 MHz |
 | z8086 alone | 3,703 / 7680 | 3 / 32 | 34.5 MHz |
-| `pgc_top` (original board) | 5,030 / 7680 | 13 / 32 | 33.6 MHz (25 MHz needed) |
-| `pgc_top` with `-DPGC_HDMI` (HDMI board) | 5,142 / 7680 | 13 / 32 | 35.6 MHz |
+| `pgc_top` (original board) | 5,709 / 7680 | 22 / 32 | 33.6 MHz (25 MHz needed) |
+| `pgc_top` with `-DPGC_HDMI` (HDMI board) | 5,818 / 7680 | 22 / 32 | 33.7 MHz |
 
 The PGC does not fit the official 3,520-cell HX4K configuration; it relies on
 the full 7,680-cell array of the HX4K/HX8K die.
@@ -375,7 +405,8 @@ All new files; nothing original is modified (the original `README.md` is now
 | `verilog/pgc_video.v` | timing, line prefetch, LUT, DAC |
 | `verilog/pgc_hdmiport.v` | TFP410 output and colour quantizer for the HDMI board |
 | `verilog/pgc_flash.v` | copies the firmware from SPI flash to SRAM at power-up |
-| `verilog/pgc_ram.v` | block-RAM building blocks |
+| `verilog/pgc_ram.v` | block-RAM building blocks, character ROM |
+| `verilog/pgc_mkfont.py` | builds the character generator from U25, or from the line-doubled `cga.hex` |
 | `verilog/pgc_sim.cpp` | Verilator testbench: SRAM, SPI flash, ISA host, frame grabber |
 | `verilog/pgc_trace.py` | firmware tracer on the unicorn CPU emulator |
 | `verilog/pgc_z8086.patch` | patch applied to the fetched z8086 core |
@@ -384,7 +415,7 @@ All new files; nothing original is modified (the original `README.md` is now
 | `verilog/pgc_hdmi.pcf` | the same for the HDMI board (TFP410 pins instead of RGBI) |
 | `verilog/.gitignore` | keeps `pgc_build/` and `pgc_roms/` out of git |
 | `pgc_docs/` | logic diagram transcriptions (processor, emulator, memory cards) |
-| `images/pgc_sim_scene.png` | simulated output shown above |
+| `images/pgc_sim_scene.png`, `images/pgc_sim_cga.png` | simulated output shown above |
 
 ## Simulation
 
@@ -394,9 +425,11 @@ All new files; nothing original is modified (the original `README.md` is now
    the SRAM model (about 1.1M cycles, 45 ms);
 2. the CPU boots; the testbench polls C63FB-C63FE through ISA memory reads
    until the self test finishes (about 4.3M cycles, 170 ms);
-3. with `--emu`, it turns the emulator jumper on and checks the CGA host path
-   (B8000 RAM, 3D4/3D5/3D8/3D9 capture, 3DA); `--hf` asks for high-function
-   display through C630C;
+3. it waits for the firmware's main loop (sends `CA ` and waits for it to be
+   consumed); with `--emu` it turns the emulator jumper on and checks the CGA
+   host path (B8000 RAM, 3D4/3D5/3D8/3D9 capture, 3DA); `--hf` asks for
+   high-function display through C630C; `--cga-mode 1|3|4|6` programs the
+   emulated CGA like the BIOS and writes a test pattern to B8000;
 4. it sends each `--cmd` string through the output FIFO exactly as the IBM
    manual describes, and waits for the PGC to consume it;
 5. after `--settle-frames` frames it saves a frame from the VGA pins and the
@@ -414,8 +447,10 @@ RESULT: self-test PASS, CGA host path not tested, commands consumed
 ```
 
 A simulated second of PGC time takes roughly 10 seconds. Debug aids:
-Verilator `-DPGC_TRACE_LUT` prints LUT writes; `PGC_SAMPLE_PC=1` samples code
-fetch addresses while waiting for `--hf`.
+Verilator `-DPGC_TRACE_LUT` prints LUT writes; `PGC_SAMPLE_PC=1` prints a
+histogram of code fetch addresses while waiting for `--hf`;
+`PGC_TRAP=0x2830C` (with `PGC_TRAP_AFTER=cycles`) prints the bus history the
+first time the CPU writes an address.
 
 `pgc_trace.py` runs the same firmware on the unicorn CPU emulator with the
 schematic memory map (or MAME's with `--mame-map`) and prints every hardware
@@ -430,20 +465,14 @@ python3 pgc_trace.py pgc_roms --irq --r38001 0x80 --cmd-at 150 --poke 0x30C=0 --
 
 ## To do / open questions
 
-* **CGA emulation mode in the RTL.** With the emulator jumper on, the firmware
-  boots into CGA emulation (as on a real card). In the RTL it then keeps
-  re-running its full-screen clear (linear 0x5012, mode-5 fill of 480 lines)
-  and does not act on a display request; the unicorn model of the same
-  firmware does not do this. Next step: compare hardware-access traces of the
-  two in CGA mode.
-* **CGA emulator display**: render text and graphics from emulator RAM through
-  the 8x16 font (U25) per the emulator card transcription (FUNCTION /
-  STARTADD / CURSOR, PEL bus format), and switch between emulator and
-  high-function output as the real card does (HFGL / BOARDEN; the select
-  signal is not fully traced yet).
-* **State length memory**: drive the timing generator live from the 16
-  registers (needed for CGA modes with other 6845 values) and implement the
-  INIT preset.
+* **CGA emulator details** from the transcription not yet modelled: the
+  firmware adds the start address to the cursor address (harmless at start
+  address 0), CPU/display slot contention ("snow" in 80 columns), the border
+  colour (not shown by the real card either), light pen.
+* **Switching between emulator and high-function output** is done by EM0H;
+  the exact gating on the card (HFGL / HUMPL / BOARDEN) is not fully traced.
+* **State length memory**: the horizontal states and the INIT preset are not
+  used yet; vertical timing follows the registers.
 * **Nibble write enables** (control bits 2:1) and the exact FPLA/FPLS
   behaviour for multi-pel writes (modelled, not transcribed).
 * **IBM diagnostics**: run the PGC diagnostics from the IBM Advanced

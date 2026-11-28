@@ -18,7 +18,8 @@
 #         checkout of that project: HDMI_GG=/path/to/graphics-gremlin-hdmi/verilog
 #
 # The PGC firmware ROMs are IBM copyright and are NOT in this repository.
-# Put 6137323.u44 and 6137322.u43 (1984 firmware) in $(PGC_ROMS).
+# Put 6137323.u44 and 6137322.u43 (1984 firmware) in $(PGC_ROMS), and
+# optionally the CGA emulator character ROM 6137560.u25.
 #
 # The CPU is the z8086 core by nand2mario (Apache-2.0), fetched at build time
 # at a pinned revision and patched with pgc_z8086.patch (Yosys
@@ -95,9 +96,20 @@ $(Z8086_DIR)/.patched: pgc_z8086.patch
 	touch $@
 
 # ---------------------------------------------------------------------------
-# Synthesis (tools run inside $(PGC_ODIR) so $readmemh finds ucode.hex)
+# CGA emulator character generator: IBM U25 (6137560) from $(PGC_ROMS) if
+# present, otherwise the original Gremlin's 8x8 CGA font with doubled lines.
 # ---------------------------------------------------------------------------
-$(PGC_ODIR)/$(PGC_IMG).json: $(PGC_SOURCES) $(Z8086_DIR)/.patched
+PGC_FONT = $(PGC_ODIR)/pgc_font.hex
+
+$(PGC_FONT): pgc_mkfont.py cga.hex $(wildcard $(PGC_ROMS)/6137560.u25)
+	mkdir -p $(PGC_ODIR)
+	python3 pgc_mkfont.py --u25 $(PGC_ROMS)/6137560.u25 --cga cga.hex -o $@
+
+# ---------------------------------------------------------------------------
+# Synthesis (tools run inside $(PGC_ODIR) so $readmemh finds ucode.hex and
+# pgc_font.hex)
+# ---------------------------------------------------------------------------
+$(PGC_ODIR)/$(PGC_IMG).json: $(PGC_SOURCES) $(Z8086_DIR)/.patched $(PGC_FONT)
 	cd $(PGC_ODIR) && $(YOSYS) -q -l $(PGC_IMG).yosys.log -p \
 	  'read_verilog -sv $(Z8086_SRC); read_verilog $(PGC_DEFS) $(addprefix ../,$(PGC_SOURCES)); synth_ice40 -top pgc_top -json $(PGC_IMG).json; stat'
 
@@ -146,7 +158,7 @@ prog-fw: $(PGC_ODIR)/pgc_fw.bin
 # ---------------------------------------------------------------------------
 sim: $(PGC_ODIR)/obj_dir/Vpgc_core
 
-$(PGC_ODIR)/obj_dir/Vpgc_core: $(PGC_CORE_SOURCES) pgc_sim.cpp $(Z8086_DIR)/.patched
+$(PGC_ODIR)/obj_dir/Vpgc_core: $(PGC_CORE_SOURCES) pgc_sim.cpp $(Z8086_DIR)/.patched $(PGC_FONT)
 	cd $(PGC_ODIR) && $(VERILATOR) --cc --exe --build -j 0 -O3 \
 	  -Wno-fatal -Wno-WIDTH -Wno-UNUSED -Wno-PINCONNECTEMPTY -Wno-CASEINCOMPLETE \
 	  --top-module pgc_core -GFW_FLASH_ADDR=24\'h0F0000 \

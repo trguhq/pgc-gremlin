@@ -87,7 +87,10 @@ module pgc_core #(
 
     // Debug
     output cpu_running,
-    output [19:0] dbg_cpu_addr
+    output [19:0] dbg_cpu_addr,
+    output [19:0] dbg_lb_addr,      // debug: local bus address
+    output dbg_lb_write,            // debug: a local bus write starts this cycle
+    output [7:0] dbg_lb_wdata
 );
 
     localparam [18:0] VRAM_BASE = 19'h00000;
@@ -232,7 +235,10 @@ module pgc_core #(
     reg [3:0] accel = 4'd0;          // MODE: multi-pel write mode M3..M0
     reg boarden = 1'b0;              // MODE: A5 ("BOARDEN", function TBD)
     reg [7:0] function_reg = 8'd0;
-    reg [7:0] startadd_reg = 8'd0;
+    reg [7:0] startadd0 = 8'd0;      // 34001: start address high
+    reg [7:0] startadd1 = 8'd0;      // 34003: start address low + display half
+    reg [7:0] startadd2 = 8'd0;      // 34005: cursor address high
+    reg [7:0] startadd3 = 8'd0;      // 34007: cursor address low
     reg [7:0] cursor_reg = 8'd0;
     reg init_strobe = 1'b0;          // pulse on INIT reads (video preset TBD)
 
@@ -248,6 +254,9 @@ module pgc_core #(
     // CPU address decode
     // ------------------------------------------------------------------
     wire [19:0] A = lb_addr;
+    assign dbg_lb_addr = lb_addr;
+    assign dbg_lb_write = lb_req & lb_wr & ~lb_ack & (cst == C_IDLE);
+    assign dbg_lb_wdata = lb_wdata;
     wire sel_rom   = (A[19:16] == 4'h0);
     wire sel_state = (A[19:15] == 5'b00010);
     wire sel_eram  = (A[19:15] == 5'b00011);
@@ -413,10 +422,14 @@ module pgc_core #(
                                     end
                                 end
                                 2'b10: begin    // 34000
-                                    if (A[0])
-                                        startadd_reg <= lb_wdata;
-                                    else
+                                    if (!A[0])
                                         function_reg <= lb_wdata;
+                                    else case (A[2:1])    // 74LS670 register file
+                                        2'd0: startadd0 <= lb_wdata;
+                                        2'd1: startadd1 <= lb_wdata;
+                                        2'd2: startadd2 <= lb_wdata;
+                                        default: startadd3 <= lb_wdata;
+                                    endcase
                                 end
                                 default: begin  // 36000
                                     cursor_reg <= lb_wdata;
@@ -518,11 +531,14 @@ module pgc_core #(
     // ------------------------------------------------------------------
     // Video
     // ------------------------------------------------------------------
-    pgc_video video (
+    pgc_video #(.ERAM_BASE(ERAM_BASE)) video (
         .clk(clk), .reset(reset),
         .stateparam(stateparam),
         .display_enable(1'b1),
         .cpu_blank_n(nibble_reg[0]),
+        .func(function_reg[5:0]),
+        .sa0(startadd0), .sa1(startadd1), .sa2(startadd2), .sa3(startadd3),
+        .cursor_mask(cursor_reg),
         .req(v_req), .addr(v_addr), .urgent(v_urgent),
         .gnt(v_gnt), .rvalid(v_rvalid), .rdata(sram_rdata),
         .lut_we(lut_we), .lut_odd(lut_odd), .lut_index(lut_index),
@@ -536,6 +552,6 @@ module pgc_core #(
     );
 
     wire _unused = &{1'b0, boarden, nibble_reg, function_reg, init_strobe,
-                     startadd_reg, cursor_reg, v_in_vsync, fl_req};
+                     v_in_vsync, fl_req};
 
 endmodule

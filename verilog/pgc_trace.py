@@ -50,6 +50,8 @@ ap.add_argument('--poke', action='append', default=[],
                 help='host write ADDR=VAL into the communication area at --cmd-at, e.g. 0x30C=0')
 ap.add_argument('--r38001', type=lambda x: int(x, 0), default=0xFF,
                 help='value returned by 38001 (bit 7 = emulator jumper, bit 4 = EM0H); 0x80 enables CGA emulation')
+ap.add_argument('--count-pc', type=lambda x: int(x, 0), action='append', default=[],
+                help='count executions of this linear code address (repeatable)')
 ap.add_argument('--mame-map', action='store_true',
                 help="use MAME's memory map (INIT swaps F8000 from ROM to emulator RAM)")
 a = ap.parse_args()
@@ -199,6 +201,12 @@ def watch(uc_, access, addr, size, value, data):
 if a.watch:
     uc.hook_add(UC_HOOK_MEM_WRITE, watch)
     uc.hook_add(UC_HOOK_MEM_READ, watch)
+
+from unicorn import UC_HOOK_CODE
+for pc in a.count_pc:
+    def _cnt(uc_, addr, size, data):
+        counts[('PC', data)] += 1
+    uc.hook_add(UC_HOOK_CODE, _cnt, pc, begin=pc, end=pc)
 
 # Reset: CS:IP = F000:FFF0 -> ROM alias at FFFF0
 uc.reg_write(UC_X86_REG_CS, 0xF000)
