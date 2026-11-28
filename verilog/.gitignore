@@ -1,0 +1,4 @@
+# PGC port: build output and the IBM firmware ROM images.
+# The ROMs are IBM copyright: never commit them.
+pgc_build/
+pgc_roms/

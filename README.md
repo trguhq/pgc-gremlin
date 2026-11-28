@@ -1,176 +1,473 @@
-# The Graphics Gremlin - a Retro ISA Video Card
+# PGC Gremlin - the IBM Professional Graphics Controller on the Graphics Gremlin
 
-The Graphics Gremlin is an FPGA-based ISA video card specifically designed to emulate certain old video standards. This initial release emulates the original IBM PC monochrome graphics adapter (MDA) as well as the original IBM color graphics adapter (CGA). Since the logic is defined by the bitstream loaded into the FPGA, new emulations may be available in the future to support other video standards.
+This is a fork of Eric Schlaepfer's [Graphics Gremlin](https://github.com/schlae/graphics-gremlin),
+an FPGA-based ISA video card that emulates the IBM MDA and CGA. This fork adds a
+fourth bitstream that recreates the **IBM Personal Computer Professional Graphics
+Controller (PGC, 1984)** on the same, unmodified board: 640x480 at 256 colours
+from a 4096-colour palette, the PGC's command processor, and its CGA emulation
+interface. It can also be built for the
+[Graphics Gremlin HDMI](https://github.com/yeokm1/graphics-gremlin-hdmi) board.
 
-![Graphics Gremlin PCB photo](https://github.com/schlae/graphics-gremlin/blob/main/images/gremlin.jpg)
+The original Graphics Gremlin documentation (hardware, assembly, programming,
+switches, MDA/CGA) is unchanged and lives in **[READORIG.md](READORIG.md)** and
+[verilog/README.md](verilog/README.md). The original MDA/CGA sources are not
+modified; everything PGC-related is in new `pgc_*` files with its own makefile
+(`verilog/pgc.mk`) and pin files (`verilog/pgc.pcf`, `verilog/pgc_hdmi.pcf`).
+Transcriptions of the PGC logic diagrams are in [pgc_docs/](pgc_docs/README.md).
 
-But why emulate an old video card when they are still fairly easy to find online? Cards aren't hard to find, but monitors that can sync to the unusual frequencies used by MDA (18KHz) and CGA (15KHz) are much harder to find, and these frequencies are rarely supported by modern LCD monitors or video capture hardware.
+![IBM PGC firmware output, captured from the simulated VGA pins](images/pgc_sim_scene.png)
 
-For both MDA and CGA, the Graphics Gremlin has a VGA port that can deliver video running at standard (31KHz) frequencies that are well supported by LCD monitors, VGA-to-HDMI converters, and USB capture devices.
+*The image above is the real IBM PGC firmware running on the FPGA design (in
+simulation), drawing `CLEARS`, `CIRCLE`, `RECT`, a filled circle and `TEXT`
+sent through the PGC's command FIFO, captured from the simulated VGA output
+pins after the PGC look-up table.*
 
-Here are the design files. The BOM includes Mouser Electronics parts numbers for everything except for the 0.1" headers which are typically cut to length anyway.
+## Status
 
-[Schematic](https://github.com/schlae/graphics-gremlin/blob/main/isavideo.pdf)
+Work in progress. As of this commit:
 
-[Bill of Materials](https://github.com/schlae/graphics-gremlin/blob/main/isavideo.csv)
+| Area | State |
+|---|---|
+| IBM firmware boots on the FPGA design | **Yes (simulation).** The unmodified 1984 IBM firmware is copied from SPI flash into SRAM, boots on a soft 8088, and its own power-on self test reports pass (`C63FB-C63FE = A5 5A 55 AA`). |
+| High-function graphics (640x480x8) | **Works in simulation.** ASCII commands sent through the documented FIFO protocol draw correctly; palette (`LUT`) changes appear on the VGA pins. |
+| Hardware model | Follows the processor/memory/emulator card **logic diagrams**, not MAME (see [Findings](#findings-from-the-logic-diagrams-and-firmware)). |
+| Vertical-retrace interrupt, TEST pin | Implemented. Required fixing an interrupt bug in the z8086 CPU core (see below). |
+| CGA emulation, host side | B8000-BFFFF emulator RAM, 3D0-3DF register capture into PGC RAM, 3DA status: **implemented and tested in simulation**. |
+| CGA emulation, display side | **Not yet.** With the emulator jumper on, the firmware boots into CGA emulation mode; the emulator renderer is the next big piece, and there is an open issue (below). |
+| Video timing from the PGC "state length memory" | Values decoded from the schematic and used as fixed native timing (820x508, 25 MHz, 30.49 kHz / 60 Hz); not yet driven live from the registers. |
+| FPGA build, original board | **Fits and meets timing**: 5,030 / 7,680 logic cells (65%), 13 / 32 block RAMs, 105 / 107 I/O, 33.6 MHz achieved (nextpnr; icetime 31.5 MHz) vs 25 MHz required. |
+| FPGA build, HDMI board | **Fits and meets timing**: 5,142 / 7,680 logic cells (66%), 13 / 32 block RAMs, 105 / 107 I/O, 35.6 MHz achieved (icetime 33.8 MHz). |
+| Real hardware | **Not yet tested on a board.** |
+| IBM diagnostics | Not yet run. MAME's PGC emulation fails them; passing them is a goal. |
 
-[Fab Files](https://github.com/schlae/graphics-gremlin/blob/main/fab/isavideo_rev2.zip)
+## Quick start
 
-## Fabrication and Assembly Notes
+All commands are run in `verilog/`.
 
-The circuit board is a 2-layer board, 4.19 x 3.74 inches (106 x 95mm). No special edge connector bevel is required, but you may want to specify at least ENIG plating. If you are rich then you could spend the extra money and get hard gold plated edge fingers. Order the boards with a fancy soldermask color so you can show off, or stick with a plain green to blend in.
+### Tools
 
-You probably shouldn't attempt this project if you've never soldered surface mount components before. It'll lead to a lot of frustration and potentially damaged boards and parts.
+* Synthesis: a **recent Yosys** (tested with 0.71) plus nextpnr-ice40 and the
+  IceStorm tools. Ubuntu 24.04's Yosys 0.33 cannot parse the CPU core. The
+  [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build) works, as do
+  the YoWASP Python packages (`pip install yowasp-yosys yowasp-nextpnr-ice40`,
+  then pass `YOSYS=yowasp-yosys NEXTPNR=yowasp-nextpnr-ice40`).
+* Simulation: Verilator 5 (tested with 5.020) and a C++ compiler.
+* `git` and network access the first time (the CPU core is fetched, see below).
+* Optional: Python 3 with `unicorn` for the firmware tracer (`pgc_trace.py`).
 
-There are two main methods you can use to assemble the board: reflow and hand soldering. Using the reflow method means that you'll need to order the solder stencil for the top side (there are no parts on the bottom of the board), and be sure to have fresh solder paste and some sort of vacuum pick-and-place tool. This method can be very quick but does require some skill and practice. 
+### The IBM firmware
 
-Hand soldering is good when you only want to assemble a single board. This board has no BGA or leadless components which makes hand soldering possible. Some components have a very fine lead pitch (0.5mm) so only attempt this if you are comfortable with your soldering skills.
+The PGC's 8088 firmware is IBM copyright and is **not** in this repository.
+You need the two 1984 ROMs, and optionally the emulator character ROM:
 
-No matter which method you use, I recommend inspecting every solder joint very carefully under a microscope to make sure there are no solder bridges. If there are, clean them out with some solder braid.
+| File | Chip | Size | CRC32 | Contents |
+|---|---|---|---|---|
+| `6137323.u44` | U44 | 32KB | `f564f342` | firmware, 8088 addresses 00000-07FFF |
+| `6137322.u43` | U43 | 32KB | `5e6cc82f` | firmware, 8088 addresses 08000-0FFFF |
+| `6137560.u25` | U25 | 4KB | `1e908603` | 8x16 character generator for the CGA emulator (not used yet) |
 
-Be careful not to mix up the two voltage regulators: they provide *different* voltages!
+The two firmware CRCs match MAME's `ibm_6137323_pgc_card_27256.bin` and
+`ibm_6137322_pgc_card_27256.bin` (the "1984" BIOS of MAME's `pgc` device).
+Put them in `verilog/pgc_roms/` (ignored by git).
 
-R11 should not be stuffed. By default this means that the 14.318MHz clock is generated on board. If you *move* R25 to R11, then the 14.318MHz clock comes from the ISA bus. The motherboard's 14.318MHz oscillator isn't always accurate enough for CGA color composite video.
+### Build, simulate, program
 
-Header J6 is optional. If you want to install it, remove pin 2 for keying.
-
-Before plugging the card into a PC, it is wise to use a multimeter to verify that there are no short circuits between the +5V line (ISA bus pin B3) and ground or between the +12V line (ISA bus pin B9) and ground.
-
-The card bracket may be fabricated from a plain, blank bracket such as a Keystone Electronics 9200. The dimensions are included in the KiCad file on the Dwgs.User layer. The best way to make holes in the bracket is by using a hand-operated sheet metal punch. A chassis nibbler is useful for making the DE-9 openings and the opening for the DIP switch bank.
-
-You can also try 3D printing the bracket using the file below. There is a small line printed near the top which marks where you have to bend the bracket after you finish printing it. Use a hair dryer or a heat gun (on low) to soften it, and then bend it over a straightedge or ruler. For a slightly better finish on the outside of the bracket, flip it over in your slicer software so that the outside surface faces the bed of the printer.
-
-[ISA bracket STL file](https://github.com/schlae/graphics-gremlin/blob/main/isabracket.stl)
-
-## The FPGA
-[A separate document discusses the Verilog code.](https://github.com/schlae/graphics-gremlin/blob/main/verilog/README.md)
-
-Programming the FPGA is fairly easy and can be done with an FTDI FT2232H Mini Module [datasheet here](https://www.ftdichip.com/Support/Documents/DataSheets/Modules/DS_FT2232H_Mini_Module.pdf).
-
-Wiring for the FT2232H mini module is as follows:
-
-| Point 1    | Point 2       | Description           |
-| ---------- | ------------- | --------------------- |
-| CN2 pin 1  | CN2 pin 11    | V3V3 to VIO strap     |
-| CN3 pin 1  | CN3 pin 3     | VBUS to VCC strap     |
-| CN2 pin 3  | CN3 pin 12    | V3V3 to VIO strap (2) |
-| CN2 pin 14  | SPI cable pin 1 | CS                 |
-| CN2 pin 16  | SPI cable pin 2 | CDONE              |
-| CN2 pin 7   | SPI cable pin 3 | SCK (serial clock) |
-| CN2 pin 15  | SPI cable pin 4 | CRESET             |
-| CN2 pin 9   | SPI cable pin 5 | CIPO (controller in, peripheral out) |
-| CN2 pin 2   | SPI cable pin 6 | GND                |
-| CN2 pin 10  | SPI cable pin 7 | COPI (controller out, peripheral in) |
-| n/a         | SPI cable pin 8 | not used           |
-
-To program the FPGA, power needs to be applied. The simplest way to do this is to drop it in a nearby PC and turn it on. With the cable plugged in to a USB port, you can use the [Project IceStorm](http://www.clifford.at/icestorm/) tool "iceprog" to program the SPI flash memory.
-
-`iceprog -p isavideo.binm`
-
-Once the SPI flash has been programmed, iceprog toggles the reset line so that the FPGA loads the new bitstream. At this point it will be active on the ISA bus, but the PC's BIOS doesn't know about it. Reboot the computer and it should find it.
-
-Note that leaving the programming cable plugged in can sometimes cause issues with the FPGA being held in reset when the PC powers up. In that case, simply unplug the cable and reboot the PC.
-
-### Windows Instructions
-Thanks to [midicdj1000](https://github.com/midicdj1000), here are some instructions for programming the FPGA using Windows.
-
-1. Download and extract the Windows build of the [OSS CAD Suite](https://github.com/YosysHQ/oss-cad-suite-build/releases).
-2. Connect the FT2232H mini module according to the directions in the previous section.
-3. Install the [FTDI driver](https://ftdichip.com/drivers/).
-4. Change the driver to libusbK using these [instructions](https://learn.adafruit.com/adafruit-ft232h-breakout/windows-setup).
-5. From the command line in the Bin folder of the OSS-CAD-Suite folder, run `iceprog -p isavideo.binm`. (Be sure to include the appropriate path to the isavideo.binm file, or simply copy the file into the Bin folder.)
-
-## The Red Switch Bank
-
-The red switch bank on the top right of the card controls two things: the bitstream selected by the FPGA when it powers up and specific settings for the selected bitstream.
-
-The bitstream is selected using switches 3 and 4:
-
-| 3      | 4      | Description  | Default |
-| ------ | ------ | ------------ | ------- |
-| open   | open   | Bitstream 0  | MDA (VGA compatible signal) |
-| open   | closed | Bitstream 1  | MDA (MDA monitors only) |
-| closed | open   | Bitstream 2  | CGA (both VGA and CGA compatible signals) |
-| closed | closed | Bitstream 3  | Not used |
-
-For example, if you want to use MDA with a VGA monitor, set switches 3 and 4
-to the open (up) position. (CGA has support for both VGA and CGA monitors built in since it implements a line doubler.)
-
-The remaining two switches have a function that is bitstream-dependent.
-
-| Switch | MDA (VGA comp.) | MDA | CGA |
-| ------ | --------------- | --- | --- |
-| 1      | Not used | Not used | closed=composite mode. open=VGA mode |
-| 2      | Not used | Not used | closed=thin font. open=normal font |
-
-## Connectors
-
-The Graphics Gremlin provides both a 9-pin RGBI connector and a 15-pin VGA connector. The 9-pin connector is designed for use with digital monitors such as the IBM 5151, 5153, or a variety of older multisync monitors.
-
-The RCA jack is used for CGA composite video when that bitstream is selected (see the previous section). Note that the signal for the RCA jack is also used as the green channel for the VGA connector so they cannot both be used at the same time.
-
-Connector J6 is for compatibility with IBM CGA cards which provide the composite signal for RF modulators. This connector is really only useful if you want to use the card with an IBM 5155 Portable PC (the internal monitor has a cable that plugs into this connector).
-
-## Troubleshooting
-
-This is a complex card with many fine-pitch components, so most likely any issues you run into will be caused by a solder bridge or broken connection. Go back and check each solder joint using a microscope. Make sure you didn't install any chips or the clock oscillators the wrong way around.
-
-A few things to confirm for basic operation include:
-
-1. Are the 3.3V and 1.2V regulators putting out those voltages?
-2. Are the two clock oscillators generating 10MHz and 14.318MHz?
-3. Can the SPI flash get programmed by the FTDI board *and verified?*
-
-Unlike the namesake video cards of old, the FPGA comes up with the internal card registers fully programmed and the card should generate video even if the ISA bus interface isn't working at all. A simple check involves configuring the switch bank for CGA and confirming that it produces a video signal. You can even flip to composite mode to make sure that works as well.
-
-Checking these first can help you narrow down the source of the problem.
-
-To confirm proper operation on the ISA bus, it's helpful to set up a PC with a VGA card (or CGA card) and the Graphics Gremlin configured for MDA. These can coexist on the same PC.
-
-Boot up the PC and run the DOS DEBUG program. Then see if you can access the CRTC registers. Unlike the original MDA card, these can be read back. Note: if you use the VGA compatible MDA mode, then these registers cannot be written to.
-
-```
-o 3b4 0
-i 3b5
+```bash
+make -f pgc.mk                  # pgc_build/pgc_top.bin (+ timing report)
+make -f pgc.mk sim              # pgc_build/obj_dir/Vpgc_core
+make -f pgc.mk run-sim SIM_ARGS="--cmd 'CA ' --cmd 'CLEARS 1 COLOR 14 CIRCLE 150 ' --settle-frames 40"
+make -f pgc.mk multiboot        # pgc_build/isavideo_pgc.binm: MDA70, MDA, CGA, PGC
+make -f pgc.mk prog             # write the multiboot image (iceprog)
+make -f pgc.mk prog-fw          # write the IBM firmware to flash offset 0xF0000
 ```
 
-This should return a number that is not 0 or FF. (The exact number depends on which MDA bitstream you are using).
+`multiboot` uses the original `Makefile` to build the three original images
+into `build/`, then appends the PGC as **image 3**, which the board selects
+with **switches 3 and 4 both closed** (the slot the original README lists as
+"not used"). `prog-fw` only erases and writes the last 64KB of the 1MB flash,
+so it does not disturb the bitstreams (and vice versa).
 
-If that works, then check to see if you can read and write the MDA video memory area:
+The simulation writes `pgc_sim_video.ppm` (a frame grabbed from the RGB/sync
+outputs) and `pgc_sim_fb.pgm` (the raw framebuffer) into `pgc_build/`.
 
-`e b000:0000 55 aa 55 aa`...
+### Graphics Gremlin HDMI board
 
-and to check what you just wrote
+```bash
+make -f pgc.mk BOARD=hdmi                       # pgc_build/pgc_top_hdmi.bin
+make -f pgc.mk BOARD=hdmi multiboot HDMI_GG=/path/to/graphics-gremlin-hdmi/verilog
+make -f pgc.mk BOARD=hdmi prog HDMI_GG=...      # then prog-fw as above
+```
 
-`d b000:0000`
+The [HDMI board](https://github.com/yeokm1/graphics-gremlin-hdmi) replaces the
+RGBI connector with a TI TFP410 DVI transmitter; everything else (ISA, SRAM,
+VGA DAC, switches, SPI flash) is wired like the original, so the same core is
+used with a different top-level option (`-DPGC_HDMI`) and pin file
+(`pgc_hdmi.pcf`, video pins taken from that project's `gremlin.pcf`).
 
-This will exercise the connections to the SRAM.
+* The **VGA connector** shows the full PGC palette, as on the original board.
+* The **HDMI connector** gets the same 640x480 picture at the PGC's native
+  timing with a 25 MHz pixel clock, but the board feeds the TFP410 with only
+  five colour lines. Per its schematic (rev 2.4) each channel gets four levels
+  (00, 40, B0, F0) and red/blue share one intensity bit, which is exact for the
+  16 CGA colours but only 32 colours in all. `pgc_hdmiport.v` quantizes the
+  12-bit LUT output to that (checked: all 16 CGA colours map exactly).
+* Multiboot: the HDMI project's images 0-2 (MDA 70Hz, CGA 70Hz, CGA 60Hz) are
+  built from a checkout of that project (`HDMI_GG`) and the PGC replaces its
+  image 3 (the CGA overscan debug mode), again selected with switches 3 and 4
+  closed.
+* As the HDMI project notes for CGA, some HDMI monitors are pickier about
+  nonstandard timing; the PGC's 30.49 kHz / 60 Hz, 820x508 raster is close to,
+  but not exactly, VGA 640x480.
 
-Other strange things that can happen:
-* If the PC just beeps out an error code during startup, check for motherboard jumpers or switches that have to be set. You might also try a dual video card setup with a VGA card.
-* If the PC never boots at all, it could be that the IO\_READY pin (A10) on the ISA bus is stuck low. Also check for any short circuits on the address, data, or control lines.
-* If the PC power supply refuses to start or if there is smoke, then you probably have a short circuit on the +5V or +12V line on the card. Check for things like solder paste smeared underneath capacitors or traces shorted to the ground plane.
+### First test on real hardware (DOS DEBUG)
 
-In general, use a logical process of elimination to find where the fault (or faults!) lurks.
+1. `make -f pgc.mk prog` and `make -f pgc.mk prog-fw` with the programming
+   cable attached (see READORIG.md for the cable), then close switches 3 and 4
+   and leave switch 1 open (CGA emulator off).
+2. Boot DOS and check the PGC's self test and firmware version:
+   ```
+   -d c600:3f8 l8
+   ```
+   Expect `03 01 xx A5 5A 55 AA`. `A5` means the soft 8088 ran the self test;
+   `5A 55` are good checksums of the two ROM halves (so the flash copy worked);
+   `AA` is the RAM test.
+3. Send a command through the output FIFO (pointers start at 0 after power
+   up) and fill the screen with colour 3 of the default palette (dark grey):
+   ```
+   -e c600:0 "CA CLEARS 3 "
+   -e c600:300 0c
+   -d c600:300 l2
+   ```
+   The two bytes at C6300/C6301 should both read `0C` once the PGC has
+   consumed the command, and the VGA monitor should change colour.
 
-## Emulation Accuracy
+### Switches (PGC bitstream)
 
-The logic for both the MDA and CGA cards is as close as I could get it to match the schematics available in the technical reference manuals, with two exceptions. The VRAM interface is specific to the 8-bit SRAM chip that I am using instead of the 16-bit SRAM on the original MDA or the 16-bit DRAM used on the CGA, so it had to be quite different from the originals. As a result, the sequencer state machine had to be designed from scratch. There are some other minor differences mostly to support the nonstandard VGA-compatible signal outputs.
+| Switch | Open | Closed |
+|---|---|---|
+| 1 | CGA emulator off: no B8000 / 3Dx decode, and the firmware stays in high-function mode. **Use this for now**, and always when another CGA/EGA/VGA card is installed | CGA emulator on (the firmware then boots into CGA emulation display mode, whose renderer is not implemented yet) |
+| 2 | communication area at C6000 | communication area at C6400 |
+| 3, 4 | (bitstream select) | both closed = PGC |
 
-Accuracy is a work in progress. Certain demos, like 8088MPH, that require cycle-accurate operation on a 4.77MHz PC, don't work 100% correctly. The causes of this aren't yet fully understood.
+Switch 1 is the real card's jumper W1, which the firmware reads (bit 7 of 38001).
 
-## Future Plans
+## How it works
 
-Although the card supports just MDA and CGA, I'd like to support other video standards in the future. EGA and even VGA would be nice, but there are two huge challenges associated with that: they use custom gate array chips and they also use a 32-bit memory bus. This means I would need to quadruple the pixel clock to produce four 8-bit fetches from the SRAM. Due to this bus bandwidth limitation, Super VGAs are totally off the table.
+### The original PGC
 
-Other people have requested support for Hercules, Tandy, and PCjr graphics, which I might get around to implementing someday.
+The PGC (IBM 5175 monitor, 1984) is a three-board ISA card designed for IBM by
+Vermont Microsystems. It is really a small computer:
 
-There are also some neat non-graphics uses for the card. With some clever programming, the card could be turned into a memory card to extend the RAM in some of the older IBM PC and XT machines (XMS RAM). It could also emulate an expanded memory card for machines that can't run EMM386. BIOS extension ROMs stored in the NOR flash chip could also be mapped to ROM areas in the PC memory map, which might also be useful.
+* an **8088** at 8 MHz with 64KB of ROM (U44/U43) and 2KB of static RAM;
+* **320KB of display memory** organised as five 32-bit banks (40 16Kx4
+  DRAMs), scanned by a high-function graphics scanner and an address-translator
+  PROM, for a 640x480, 8-bit-per-pel display plus 32 off-screen lines;
+* a **256 x 12-bit look-up table** (three 256x4 RAMs) and a triple 4-bit DAC;
+* a video timing generator driven by a 16 x 8 **state length memory**; a
+  50 MHz oscillator gives a 25 MHz pel clock, 820 x 508 total, 30.49 kHz /
+  60.0 Hz;
+* a **CGA emulator** board: 16K x 16 emulator RAM, an 8x16 character ROM and
+  pel processing, programmed by the firmware.
 
-The card could act as a fancy POST card, perhaps even with a mini bus analyzer built in (using a connected VGA monitor).
+The host never touches display memory. It talks to the PGC through a 1KB
+**communication area** at C6000 (three 256-byte FIFOs plus pointers and flags)
+using ASCII (`CIRCLE 50`) or hexadecimal command streams, and the 8088 firmware
+draws. For CGA emulation the host's writes to B8000 and 3D0-3DF are captured by
+hardware and the firmware reprograms the emulator from them.
 
-It's even theoretically possible to implement a sound card using the composite video jack (and 7-bit resistor DAC) as the sound output.
+### The FPGA version
+
+```
+            ISA bus                                     VGA connector (and HDMI)
+               |                                              ^
+          pgc_host.v -------- comm RAM 2KB (EBR) ----+        |
+    C6000 comm area, B8000 emulator RAM, 3Dx         |   pgc_video.v
+               |                                     |   timing, line buffer,
+               |   +-------- pgc_core.v -------------+   256x12 LUT, DAC
+               |   |  8088 memory map, registers,         ^   (pgc_hdmiport.v)
+               |   |  multi-pel fill engine, IRQ          |
+               |   |        ^                             |
+               |   |   pgc_cpu.v (z8086 soft 8088)        |
+               v   v                                      |
+             pgc_sram.v  <---- arbiter ------------------+
+       IS61WV5128 512KB SRAM: display memory, emulator RAM, firmware
+               ^
+          pgc_flash.v: copies the firmware from SPI flash at power-up
+```
+
+* **One 25 MHz clock** from the 10 MHz oscillator (PLL: 10 x 80 / 32). This is
+  the PGC's own pel clock, and the CPU, SRAM and video all run on it.
+* **CPU**: [z8086](https://github.com/nand2mario/z8086) (an 8086 core that runs
+  Intel's original microcode), wrapped so that each 16-bit access becomes one
+  or two 8-bit transfers like the real 8088. It runs about 3x the speed of the
+  original 8 MHz 8088, minus memory stalls.
+* **SRAM** (single 8-bit, 10 ns): one-cycle reads, two-cycle writes, shared by
+  the boot loader, the host, video refresh and the CPU, in that priority order
+  (video jumps ahead of the CPU when its line fetch falls behind schedule).
+* **Display memory** is stored compacted as `line * 640 + x`; the 8088 still
+  sees the PGC's 1KB-per-line window at 80000-FFFFF.
+* **Video**: each line is prefetched into a two-line block-RAM buffer during
+  the previous line, then goes through the LUT to the 6/7/6-bit VGA DAC (and
+  the TFP410 on the HDMI board).
+* **Multi-pel write modes** (the PGC's fast area fill): one CPU write becomes
+  up to 20 SRAM writes in hardware, stalling the CPU until done. The real card
+  enables DRAM banks (RAS) from mode bits M3:M2 and pel lanes from M1:M0; the
+  FPGA models that as bank rule (target / all / up to target / from target) x
+  lane rule (the same four choices), which covers all 16 mode codes and
+  reproduces MAME's seven special cases.
+
+SRAM layout:
+
+| SRAM address | Contents |
+|---|---|
+| 00000-4FFFF | display memory, 640 x 512, `line * 640 + x` (lines 480-511 are off screen) |
+| 50000-57FFF | CGA emulator RAM, 16K x 16 stored as bytes (even = character, odd = attribute) |
+| 60000-6FFFF | IBM firmware image, copied from flash offset 0xF0000 at power-up |
+
+### PGC 8088 memory map
+
+From the processor card logic diagram (decoders U20-U24), checked against the
+firmware with `pgc_trace.py` and the RTL simulation:
+
+| 8088 address | Function |
+|---|---|
+| 00000-07FFF | ROM U44 (starts with the interrupt vector table) |
+| 08000-0FFFF | ROM U43 |
+| 10000-1001F | state length memory, 16 x 8, even addresses, write only: 10000 + 2s = horizontal state s, 10010 + 2s = vertical state s |
+| 18000-1FFFF | CGA emulator RAM: one 16KB half (FUNCTION bit 2) seen twice |
+| 28000-2FFFF | 2KB RAM (stack at 2800:0800), mirrored; the host sees 28000-283FF at C6000 |
+| 30000 / 30001 | LUT write, index = A8-A1: even byte = R<<4 \| G, odd byte = B |
+| 32000 (even) | **MODE**: latches *address* bits A4-A1 = multi-pel write mode and A5 = BOARDEN (3200A and 32020-3203F are the same register) |
+| 32001 | control: bit 0 CPU BLANK (0 = CPU owns the LUT, display blanked), bits 2:1 nibble write enables, bits 5:4 / 7:6 CPU / display memory board select |
+| 34000 / 34001 / 36001 | emulator FUNCTION / STARTADD / CURSOR |
+| 38000 | LUT read: R<<4 \| G |
+| 38001 | LUT read: B in bits 3:0, EM0H in bit 4, emulator jumper W1 in bit 7 |
+| 3C001 | INIT strobe: presets the video timing sequencer (maps nothing) |
+| 80000-FFFFF | display memory, 1KB per line, 512 lines, x < 640 used, **except** where A19, A9 and A8 are all 1 (offsets 300-3FF of every line): ROM U43. This is how the reset vector at FFFF0 is reached. |
+
+I/O space is unused; the firmware is entirely memory mapped. Interrupts: one
+maskable vertical-blanking interrupt, cleared by INTA, with D7 = 0 and D6 = 1
+driven during INTA (so vector 40h-7Fh). The 8088 TEST pin is HSYNC.
+
+### Host interface
+
+| Host address | Function |
+|---|---|
+| C6000-C60FF | output FIFO (host to PGC); write pointer C6300, read pointer C6301 |
+| C6100-C61FF | input FIFO (PGC to host); C6302 / C6303 |
+| C6200-C62FF | error FIFO; C6304 / C6305; enable with C6308 |
+| C6306 / C6307 | cold / warm start flags |
+| C630B | 1 if CGA emulation can be selected (emulator jumper on) |
+| C630C / C630D | display request / acknowledge: 1 = CGA emulation, 0 = high-function |
+| C63D8-C63DF | host writes to 3D8-3DF (filled by hardware) |
+| C63E0-C63FF | host writes to the emulated 6845, at 0x3E0 + index (filled by hardware) |
+| C63F8 / C63F9 | firmware version (03 01 for the 1984 firmware) |
+| C63FB-C63FE | self test results: A5 (CPU), 5A (ROM low), 55 (ROM high), AA (RAM) |
+| B8000-BFFFF | CGA emulator RAM, 16KB seen twice (switch 1 closed) |
+| 3D0-3DF | CGA registers (switch 1 closed): even 3D0-3D6 = 6845 index latch; odd 3D1-3D7 = 6845 data via RAM 0x3E0 + index; 3D8-3DF via RAM 0x3D8; 3DA = live status (bit 0 horizontal display inactive, bit 3 vertical blanking) |
+
+The communication area is 1KB (the card forces A10 low for host accesses);
+switch 2 moves it to C6400. The PGC never interrupts the host and never masters
+the bus, so the board's lack of an IRQ line does not matter.
+
+## Findings from the logic diagrams and firmware
+
+MAME's `isa/pgc.cpp` is the only other implementation that runs the IBM
+firmware. It was a useful starting point, but it fails the IBM diagnostics and
+does not implement the CGA emulator, so this project works from the logic
+diagrams (transcribed in [pgc_docs/](pgc_docs/README.md)) and the firmware
+itself. Findings so far:
+
+1. **The ROM image at the top of memory is permanent.** U43 is selected
+   whenever A19, A9 and A8 are all 1, so FFFF0 reaches the reset code. INIT
+   (3C001) is only a strobe to the video sequencer. MAME's "INIT swaps the ROM
+   at F8000 for emulator RAM" is wrong.
+2. **Display lines 480-511 are real memory** at F8000-FFFFF (x < 300h),
+   the manual's "20K for other purposes". The firmware keeps its LUT shadow
+   there (F8400 = line 481) and other tables.
+3. **Emulator RAM is at 18000**, a 16KB window with a bank bit, not at F8000.
+4. **LUT updates happen in the vertical interrupt.** The `LUT` command only
+   writes the shadow at F8400 + 2 x index; the vblank handler copies half the
+   table per frame with `rep movsw` to 30000 (even byte R/G, odd byte B), with
+   control bit 0 (CPU BLANK) cleared while it owns the LUT.
+5. **The vertical interrupt uses any vector from 40h to 7Fh.** All 64 vectors
+   point to one dispatcher (`0025:C96B`) that jumps through a RAM pointer at
+   28402. **INT 3 is the firmware's warm-restart entry**, which is why MAME
+   (which supplies vector 3) soft-resets.
+6. **WAIT / TEST.** Before rewriting the timing registers the firmware executes
+   `WAIT` with TEST tied to HSYNC (`0025:4669`).
+7. **CGA register capture is hardware.** The firmware reads 3D8/3D9 at
+   0x3D8/0x3D9 and 6845 register n at 0x3E0 + n of its RAM and seeds the CGA
+   power-on values there itself (`0025:4470`).
+8. **CGA emulation availability comes from hardware.** At start-up the
+   firmware reads 38001 and enables CGA emulation (C630B = 1, display request
+   C630C = 1) only if bit 7 (jumper W1) is 1 and bit 4 (EM0H) is 0. In CGA
+   emulation the firmware loads the emulator palette into the LUT (for text,
+   pel value = {0, ~colour, x, x, x}).
+9. **MODE latches address bits.** Writing anywhere in 32000-3203E (even)
+   latches A4-A1 as the write mode and A5 as BOARDEN; that is why the self test
+   writes 3200A (mode 5, BOARDEN off) and 32020.
+10. **State length memory.** The firmware writes horizontal states 2-7 =
+    `0E 01 9D 01 02 17` and vertical states 1-7 = `A0 02 02 0C 0C A0 A0`. With
+    horizontal units of 4 pels lasting N+1 units and vertical states of N
+    lines, that is 640 active pels (states 4, 5), 96 pels of sync (state 7),
+    and 480 active lines (three 160-line states) in 508. It writes the same
+    values on every mode change (and derives them from the CGA 6845 values in
+    emulation mode).
+11. **Scratch use of display memory** never touches x >= 640, so the
+    compacted framebuffer is safe (checked with `pgc_trace.py`).
+
+### z8086 interrupt bug (found and fixed here)
+
+With interrupts enabled the firmware crashed every few frames: it would stop
+consuming commands, or restart and clear the screen. With the vblank interrupt
+disabled it was perfect. The cause is in z8086: at the first clock of an
+instruction, the core pops the opcode byte from the prefetch queue **even when
+it takes an interrupt instead of executing that instruction**. The interrupt
+microcode corrects IP only by the bytes still in the queue, so the return
+address pushed on the stack is one byte too far whenever the queue holds the
+next opcode, and `IRET` resumes mid-instruction. z8086's tests are
+single-instruction vectors without external interrupts, which is why it had not
+shown up. The fix (one condition) is part of `pgc_z8086.patch` and should be
+reported upstream.
+
+## The CPU core and its patch
+
+`pgc.mk` clones [nand2mario/z8086](https://github.com/nand2mario/z8086) (Apache
+2.0) at revision `596d9a6616b90c31f35b0d0947d4c1b11aa7a674` into `pgc_build/`
+and applies `pgc_z8086.patch`, which:
+
+1. replaces `return` statements in the `translate()` function with
+   assignments, so Yosys can parse it (no functional change);
+2. adds a `test_n` input wired to the WAIT instruction's TEST condition;
+3. fixes the interrupt-entry prefetch-queue bug described above.
+
+The core's `ucode.hex` is Intel's original 8086 microcode. Its author flags its
+copyright status as the main limitation for broader use, so it is fetched at
+build time rather than stored here.
+
+Measured on this board's FPGA (iCE40HX4K die used as HX8K, `--hx8k --package tq144:4k`,
+as the original Makefile already does):
+
+| Design | Logic cells | Block RAM | Fmax |
+|---|---|---|---|
+| `cga_top` (original) | 970 / 7680 | 10 / 32 | 80 MHz |
+| `mda_top` (original) | 739 / 7680 | 8 / 32 | 100 MHz |
+| z8086 alone | 3,703 / 7680 | 3 / 32 | 34.5 MHz |
+| `pgc_top` (original board) | 5,030 / 7680 | 13 / 32 | 33.6 MHz (25 MHz needed) |
+| `pgc_top` with `-DPGC_HDMI` (HDMI board) | 5,142 / 7680 | 13 / 32 | 35.6 MHz |
+
+The PGC does not fit the official 3,520-cell HX4K configuration; it relies on
+the full 7,680-cell array of the HX4K/HX8K die.
+
+## Files
+
+All new files; nothing original is modified (the original `README.md` is now
+`READORIG.md`).
+
+| File | Purpose |
+|---|---|
+| `verilog/pgc_top.v` | FPGA top level: pins, PLL, reset, tristates; `-DPGC_HDMI` for the HDMI board |
+| `verilog/pgc_core.v` | 8088 memory map, registers, multi-pel fill engine, interrupt; everything except pins (simulation top) |
+| `verilog/pgc_cpu.v` | z8086 wrapper: 16-bit bus to 8-bit transfers, INTA vector, TEST# |
+| `verilog/pgc_host.v` | ISA side: communication area, emulator RAM, CGA register capture, 3DA |
+| `verilog/pgc_sram.v` | SRAM arbiter and pin timing |
+| `verilog/pgc_video.v` | timing, line prefetch, LUT, DAC |
+| `verilog/pgc_hdmiport.v` | TFP410 output and colour quantizer for the HDMI board |
+| `verilog/pgc_flash.v` | copies the firmware from SPI flash to SRAM at power-up |
+| `verilog/pgc_ram.v` | block-RAM building blocks |
+| `verilog/pgc_sim.cpp` | Verilator testbench: SRAM, SPI flash, ISA host, frame grabber |
+| `verilog/pgc_trace.py` | firmware tracer on the unicorn CPU emulator |
+| `verilog/pgc_z8086.patch` | patch applied to the fetched z8086 core |
+| `verilog/pgc.mk` | build, simulation, multiboot and programming targets |
+| `verilog/pgc.pcf` | `gremlin.pcf` plus the four SPI flash pins (67, 68, 70, 71) |
+| `verilog/pgc_hdmi.pcf` | the same for the HDMI board (TFP410 pins instead of RGBI) |
+| `verilog/.gitignore` | keeps `pgc_build/` and `pgc_roms/` out of git |
+| `pgc_docs/` | logic diagram transcriptions (processor, emulator, memory cards) |
+| `images/pgc_sim_scene.png` | simulated output shown above |
+
+## Simulation
+
+`pgc_sim.cpp` drives `pgc_core` like the real board:
+
+1. an SPI flash model holds the firmware at 0xF0000; the core copies it into
+   the SRAM model (about 1.1M cycles, 45 ms);
+2. the CPU boots; the testbench polls C63FB-C63FE through ISA memory reads
+   until the self test finishes (about 4.3M cycles, 170 ms);
+3. with `--emu`, it turns the emulator jumper on and checks the CGA host path
+   (B8000 RAM, 3D4/3D5/3D8/3D9 capture, 3DA); `--hf` asks for high-function
+   display through C630C;
+4. it sends each `--cmd` string through the output FIFO exactly as the IBM
+   manual describes, and waits for the PGC to consume it;
+5. after `--settle-frames` frames it saves a frame from the VGA pins and the
+   raw framebuffer (`--progress N` reports every N frames).
+
+Typical output:
+
+```
+[   1117020] firmware loaded from flash, CPU released from reset
+[   4318428] self test C63FB..C63FE = A5 5A 55 AA  (expect A5 5A 55 AA)
+[   7887398] consumed (rp == wp == 03)
+[  11951272] consumed (rp == wp == 9A)
+framebuffer colours: 1:294271 10:11497 12:400 14:848 15:184
+RESULT: self-test PASS, CGA host path not tested, commands consumed
+```
+
+A simulated second of PGC time takes roughly 10 seconds. Debug aids:
+Verilator `-DPGC_TRACE_LUT` prints LUT writes; `PGC_SAMPLE_PC=1` samples code
+fetch addresses while waiting for `--hf`.
+
+`pgc_trace.py` runs the same firmware on the unicorn CPU emulator with the
+schematic memory map (or MAME's with `--mame-map`) and prints every hardware
+access; `--watch ADDR`, `--poke OFF=VAL` and `--r38001 VAL` help chase a
+behaviour:
+
+```bash
+pip install unicorn
+python3 pgc_trace.py pgc_roms --irq --accel --log-f8 --cmd 'CA ' --cmd 'LUT 1,15,0,0 '
+python3 pgc_trace.py pgc_roms --irq --r38001 0x80 --cmd-at 150 --poke 0x30C=0 --watch 0x2830D
+```
+
+## To do / open questions
+
+* **CGA emulation mode in the RTL.** With the emulator jumper on, the firmware
+  boots into CGA emulation (as on a real card). In the RTL it then keeps
+  re-running its full-screen clear (linear 0x5012, mode-5 fill of 480 lines)
+  and does not act on a display request; the unicorn model of the same
+  firmware does not do this. Next step: compare hardware-access traces of the
+  two in CGA mode.
+* **CGA emulator display**: render text and graphics from emulator RAM through
+  the 8x16 font (U25) per the emulator card transcription (FUNCTION /
+  STARTADD / CURSOR, PEL bus format), and switch between emulator and
+  high-function output as the real card does (HFGL / BOARDEN; the select
+  signal is not fully traced yet).
+* **State length memory**: drive the timing generator live from the 16
+  registers (needed for CGA modes with other 6845 values) and implement the
+  INIT preset.
+* **Nibble write enables** (control bits 2:1) and the exact FPLA/FPLS
+  behaviour for multi-pel writes (modelled, not transcribed).
+* **IBM diagnostics**: run the PGC diagnostics from the IBM Advanced
+  Diagnostics disks; MAME fails with 3905 "cold start cycle power error".
+* **Real hardware**: SRAM write timing, flash read after configuration, VGA
+  and HDMI monitor acceptance of 30.49 kHz, ISA timing on fast machines.
+* **Performance**: area fills are SRAM-write bound: measured 2.7M pels/s, so
+  a full-screen `CLEARS` takes about 113 ms (7 frames). Single-cycle writes or
+  a 50 MHz SRAM interface would roughly double it.
+* Report the z8086 interrupt bug upstream.
+
+## References
+
+* *IBM Personal Computer Professional Graphics Controller Technical Reference*,
+  6138161, August 1984 (in IBM *Options and Adapters*), including logic
+  diagrams of the processor, emulator and memory cards.
+* John Elliott, [Professional Graphics Controller notes](https://www.seasip.info/VintagePC/pgc.html).
+* MAME, [`src/devices/bus/isa/pgc.cpp`](https://github.com/mamedev/mame/blob/master/src/devices/bus/isa/pgc.cpp).
+* nand2mario, [z8086](https://github.com/nand2mario/z8086).
+* yeokm1, [Graphics Gremlin HDMI](https://github.com/yeokm1/graphics-gremlin-hdmi).
 
 ## License
-This work is licensed under a Creative Commons Attribution-ShareAlike 4.0
-International License. See [https://creativecommons.org/licenses/by-sa/4.0/](https://creativecommons.org/licenses/by-sa/4.0/).
+
+Like the original Graphics Gremlin, this work is licensed under a Creative
+Commons Attribution-ShareAlike 4.0 International License. See
+[LICENSE](LICENSE). The z8086 core is Apache 2.0 and is fetched at build time.
+The IBM firmware and character ROMs are not included.
