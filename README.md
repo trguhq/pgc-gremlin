@@ -6,7 +6,9 @@ fourth bitstream that recreates the **IBM Personal Computer Professional Graphic
 Controller (PGC, 1984)** on the same, unmodified board: 640x480 at 256 colours
 from a 4096-colour palette, the PGC's command processor, and its CGA emulation
 interface. It can also be built for the
-[Graphics Gremlin HDMI](https://github.com/yeokm1/graphics-gremlin-hdmi) board.
+[Graphics Gremlin HDMI](https://github.com/yeokm1/graphics-gremlin-hdmi) board. This
+code is *only* for VGA and HDMI output, do not attempt to run PGC video signals through
+the composite or TTL (CGA/MDA) ports! **THIS IS AI GENERATED CODE USE AT YOUR OWN RISK.**
 
 The original Graphics Gremlin documentation (hardware, assembly, programming,
 switches, MDA/CGA) is unchanged and lives in **[READORIG.md](READORIG.md)** and
