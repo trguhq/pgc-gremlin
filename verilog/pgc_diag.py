@@ -67,6 +67,11 @@ src.add_argument('--img', help='diagnostics disk image (FAT12) holding US1PGC.DG
 ap.add_argument('--sim', default=os.path.join(HERE, 'pgc_build', 'obj_dir', 'Vpgc_core'))
 ap.add_argument('--fw', default=os.path.join(HERE, 'pgc_build', 'pgc_fw.bin'))
 ap.add_argument('--no-emu', action='store_true', help='CGA emulator jumper off')
+ap.add_argument('--turbo', action='store_true',
+                help='overclocked 8088 (switch 2 closed); the timing test then fails with 0Eh')
+ap.add_argument('--skip', action='append', default=[],
+                help='leave out a table test (34F, 35B, 368, 39C, 3A0, 3A4), repeatable;'
+                     ' e.g. --turbo --skip 34F to run the rest at the overclocked speed')
 ap.add_argument('--clocks-per-byte', type=int, default=42,
                 help='RTL clocks (25 MHz) per host code byte executed (8088 timing estimate)')
 ap.add_argument('--boot-settle', type=float, default=0.5,
@@ -116,7 +121,8 @@ if dgs[3:40].find(b'PROFESSIONAL GRAPHICS') < 0:
 # ---------------------------------------------------------------- RTL
 class Sim:
     def __init__(self):
-        cmd = [os.path.abspath(a.sim), '--fw', os.path.abspath(a.fw), '--server'] + ([] if a.no_emu else ['--emu'])
+        cmd = [os.path.abspath(a.sim), '--fw', os.path.abspath(a.fw), '--server'] + \
+              ([] if a.no_emu else ['--emu']) + (['--turbo'] if a.turbo else [])
         # run in the build directory: the model loads ucode.hex and
         # pgc_font.hex from there
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -326,6 +332,28 @@ def code(uc_, addr, size, data):
 
 for off in list(TESTS) + list(AFTER):
     uc.hook_add(UC_HOOK_CODE, code, None, SEG * 16 + off, SEG * 16 + off)
+
+# --skip: the dispatcher at 116h loads the table-test mask from [6Fh]
+# (bit n = n-th entry of the table at 79h); clear the skipped bits there.
+TABLE = ['34F', '35B', '368', '39C', '3A0', '3A4']
+skip_mask = 0
+for t in a.skip:
+    t = t.upper().rstrip('H')
+    if t not in TABLE:
+        raise SystemExit('--skip: unknown test %s (one of %s)' % (t, ', '.join(TABLE)))
+    skip_mask |= 1 << TABLE.index(t)
+
+
+def skip_tests(uc_, addr, size, data):
+    ds = uc.reg_read(UC_X86_REG_DS)
+    m = struct.unpack('<H', uc.mem_read(ds * 16 + 0x6F, 2))[0]
+    uc.mem_write(ds * 16 + 0x6F, struct.pack('<H', m & ~skip_mask))
+    print('[%8.3f s] table tests mask %02Xh, skipping %s' %
+          (sim.cycles / CLK, m & ~skip_mask, ', '.join(a.skip)))
+
+
+if skip_mask:
+    uc.hook_add(UC_HOOK_CODE, skip_tests, None, SEG * 16 + 0x116, SEG * 16 + 0x116)
 
 
 def unmapped(uc_, access, addr, size, value, data):

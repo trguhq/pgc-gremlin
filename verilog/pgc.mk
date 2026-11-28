@@ -59,6 +59,15 @@ PACKAGE     = tq144:4k
 
 BOARD      ?= vga
 HDMI_DITHER ?= 1
+# Overclocked 8088 (DIP switch 2 closed): clock in MHz (8-25) and minimum bus
+# cycle in CPU clocks (4 = 8088 timing, 0 = as fast as the memory answers).
+# Default: 25 MHz, 0 = about 2.2x the original. Switch 2 open is always the
+# original 8 MHz.
+CPU_TURBO_MHZ ?= 25
+CPU_TURBO_T   ?= 0
+# Communication area at C6400 instead of C6000 (the card's jumper W2)
+COMM_ALT      ?= 0
+PGC_PARAMS = chparam -set TURBO_MHZ $(CPU_TURBO_MHZ) -set TURBO_T $(CPU_TURBO_T) -set COMM_ALT $(COMM_ALT) pgc_top;
 ifeq ($(BOARD),hdmi)
 PGC_IMG     = pgc_top_hdmi
 PGC_PCF     = pgc_hdmi.pcf
@@ -82,7 +91,7 @@ PGC_SOURCES = pgc_top.v pgc_hdmiport.v $(PGC_CORE_SOURCES)
 
 ORIG_IMAGES = mda70_top mda_top cga_top
 
-.PHONY: all z8086 sim run-sim diag multiboot prog prog-fw test-hdmi clean-pgc
+.PHONY: all z8086 sim run-sim diag multiboot prog prog-fw test-hdmi clean-pgc FORCE
 
 all: $(PGC_ODIR)/$(PGC_IMG).bin $(PGC_ODIR)/$(PGC_IMG).rpt
 
@@ -114,9 +123,20 @@ $(PGC_FONT): pgc_mkfont.py cga.hex $(wildcard $(PGC_ROMS)/6137560.u25)
 # Synthesis (tools run inside $(PGC_ODIR) so $readmemh finds ucode.hex and
 # pgc_font.hex)
 # ---------------------------------------------------------------------------
-$(PGC_ODIR)/$(PGC_IMG).json: $(PGC_SOURCES) $(Z8086_DIR)/.patched $(PGC_FONT)
+# Rebuild when the build options change (the stamp only changes when they do)
+$(PGC_ODIR)/$(PGC_IMG).opts: FORCE
+	mkdir -p $(PGC_ODIR)
+	echo '$(PGC_PARAMS) $(PGC_DEFS)' | cmp -s - $@ || echo '$(PGC_PARAMS) $(PGC_DEFS)' > $@
+
+$(PGC_ODIR)/sim.opts: FORCE
+	mkdir -p $(PGC_ODIR)
+	echo '$(CPU_TURBO_MHZ) $(CPU_TURBO_T)' | cmp -s - $@ || echo '$(CPU_TURBO_MHZ) $(CPU_TURBO_T)' > $@
+
+FORCE:
+
+$(PGC_ODIR)/$(PGC_IMG).json: $(PGC_SOURCES) $(Z8086_DIR)/.patched $(PGC_FONT) $(PGC_ODIR)/$(PGC_IMG).opts
 	cd $(PGC_ODIR) && $(YOSYS) -q -l $(PGC_IMG).yosys.log -p \
-	  'read_verilog -sv $(Z8086_SRC); read_verilog $(PGC_DEFS) $(addprefix ../,$(PGC_SOURCES)); synth_ice40 -top pgc_top -json $(PGC_IMG).json; stat'
+	  'read_verilog -sv $(Z8086_SRC); read_verilog $(PGC_DEFS) $(addprefix ../,$(PGC_SOURCES)); $(PGC_PARAMS) synth_ice40 -top pgc_top -json $(PGC_IMG).json; stat'
 
 $(PGC_ODIR)/$(PGC_IMG).asc: $(PGC_ODIR)/$(PGC_IMG).json $(PGC_PCF)
 	$(NEXTPNR) -q -l $(PGC_ODIR)/$(PGC_IMG).pnr.log --$(DEVICE) --package $(PACKAGE) \
@@ -163,10 +183,11 @@ prog-fw: $(PGC_ODIR)/pgc_fw.bin
 # ---------------------------------------------------------------------------
 sim: $(PGC_ODIR)/obj_dir/Vpgc_core
 
-$(PGC_ODIR)/obj_dir/Vpgc_core: $(PGC_CORE_SOURCES) pgc_sim.cpp $(Z8086_DIR)/.patched $(PGC_FONT)
+$(PGC_ODIR)/obj_dir/Vpgc_core: $(PGC_CORE_SOURCES) pgc_sim.cpp $(Z8086_DIR)/.patched $(PGC_FONT) $(PGC_ODIR)/sim.opts
 	cd $(PGC_ODIR) && $(VERILATOR) --cc --exe --build -j 0 -O3 \
 	  -Wno-fatal -Wno-WIDTH -Wno-UNUSED -Wno-PINCONNECTEMPTY -Wno-CASEINCOMPLETE \
 	  --top-module pgc_core -GFW_FLASH_ADDR=24\'h0F0000 \
+  -GTURBO_MHZ=$(CPU_TURBO_MHZ) -GTURBO_T=$(CPU_TURBO_T) \
 	  $(Z8086_SRC) $(addprefix ../,$(PGC_CORE_SOURCES)) ../pgc_sim.cpp \
 	  -o Vpgc_core > verilator.log 2>&1 || (tail -40 verilator.log; false)
 

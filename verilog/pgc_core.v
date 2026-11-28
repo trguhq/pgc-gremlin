@@ -40,7 +40,9 @@ module pgc_core #(
                                             // reach the vblank dispatcher
     parameter USE_BUS_WAIT = 1,
     parameter DBG_NO_IRQ = 0,               // debug: never raise the vblank irq
-    parameter DBG_TEST_N = 2                // debug: 0/1 ties TEST#, 2 = ~hsync
+    parameter DBG_TEST_N = 2,               // debug: 0/1 ties TEST#, 2 = ~hsync
+    parameter TURBO_MHZ = 25,               // overclocked 8088 (cpu_turbo = 1):
+    parameter TURBO_T = 0                   //   clock, minimum bus cycle (pgc_cpu.v)
 ) (
     input clk,
     input reset,
@@ -84,6 +86,7 @@ module pgc_core #(
     // Configuration
     input emu_enable,
     input comm_alt,
+    input cpu_turbo,                        // 1 = overclocked 8088 (asynchronous)
 
     // Debug
     output cpu_running,
@@ -207,8 +210,8 @@ module pgc_core #(
     reg int_pending = 1'b0;
     wire int_ack;
 
-    pgc_cpu cpu (
-        .clk(clk), .reset(cpu_reset),
+    pgc_cpu #(.TURBO_MHZ(TURBO_MHZ), .TURBO_T(TURBO_T)) cpu (
+        .clk(clk), .reset(cpu_reset), .turbo(cpu_turbo),
         .lb_req(lb_req), .lb_addr(lb_addr), .lb_wr(lb_wr), .lb_wdata(lb_wdata),
         .lb_ack(lb_ack), .lb_rdata(lb_rdata),
         .intr(int_pending), .int_vector(IRQ_VECTOR), .int_ack(int_ack),

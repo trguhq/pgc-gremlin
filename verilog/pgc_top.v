@@ -22,14 +22,21 @@
 //   switch 1 ("switch3" pin): closed = CGA emulator enabled (B8000, 3Dx).
 //                             Leave open when another CGA/EGA/VGA card is in
 //                             the machine.
-//   switch 2 ("switch2" pin): closed = communication area at C6400 instead
-//                             of C6000.
+//   switch 2 ("switch2" pin): closed = overclocked 8088 (TURBO_MHZ /
+//                             TURBO_T, by default about 2.2x), open = the
+//                             original 8 MHz. Can be flipped while running.
+// The communication area address (the card's jumper W2) is a build option:
+// COMM_ALT = 1 moves it from C6000 to C6400.
 //
 // This work is licensed under the Creative Commons Attribution-ShareAlike 4.0
 // International License, like the rest of the Graphics Gremlin.
 //
 `default_nettype none
-module pgc_top(
+module pgc_top #(
+    parameter COMM_ALT = 0,         // 1: communication area at C6400
+    parameter TURBO_MHZ = 25,       // overclocked CPU clock (switch 2 closed)
+    parameter TURBO_T = 0           // and minimum bus cycle (0 = memory speed)
+) (
     // Clocks
     input clk_10m,
     input clk_14m318,
@@ -138,7 +145,7 @@ module pgc_top(
     assign bus_d = bus_dir ? bus_out : 8'hzz;
     assign ram_d = ram_doe ? ram_dout : 8'hzz;
 
-    pgc_core core (
+    pgc_core #(.TURBO_MHZ(TURBO_MHZ), .TURBO_T(TURBO_T)) core (
         .clk(clk),
         .reset(reset),
         .bus_a(bus_a),
@@ -170,7 +177,8 @@ module pgc_top(
         .pix_b(pix_b),
         .pix_de(pix_de),
         .emu_enable(switch3),
-        .comm_alt(switch2),
+        .comm_alt(COMM_ALT != 0),
+        .cpu_turbo(switch2),
         .cpu_running(),
         .dbg_cpu_addr(),
         .dbg_lb_addr(),

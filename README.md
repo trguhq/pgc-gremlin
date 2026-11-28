@@ -42,12 +42,12 @@ Work in progress. As of this commit:
 | High-function graphics (640x480x8) | **Works in simulation.** ASCII commands sent through the documented FIFO protocol draw correctly; palette (`LUT`) changes appear on the VGA pins. |
 | Hardware model | Follows the processor/memory/emulator card **logic diagrams**, not MAME (see [Findings](#findings-from-the-logic-diagrams-and-firmware)). |
 | Vertical-retrace interrupt, TEST pin | Implemented, and checked by IBM's timing test. Required fixing an interrupt bug in the z8086 CPU core (see below). |
-| CPU speed | **8 MHz 8088 timing**: z8086 on a clock enable at 8.000 MHz with 4-clock byte bus cycles. IBM's diagnostic measures it: 2560 passes of its empty loop per frame (accepted range 2432-2736). |
+| CPU speed | **8 MHz 8088 timing**: z8086 on a clock enable at 8.000 MHz with 4-clock byte bus cycles. IBM's diagnostic measures it: 2560 passes of its empty loop per frame (accepted range 2432-2736). **Switch 2 overclocks it** (default about 2.2x, adjustable at build time). |
 | CGA emulation, host side | B8000-BFFFF emulator RAM, 3D0-3DF register capture into PGC RAM, 3DA status: **implemented and tested in simulation**. |
 | CGA emulation, display side | **Works in simulation** for 40x25 and 80x25 text and 320x200 and 640x200 graphics: colours, blink, cursor, both CGA graphics palettes, the 400-line window. The firmware switches between CGA emulation and high-function display on request. |
 | Video timing from the PGC "state length memory" | Vertical timing follows the registers state by state, like the PGC's sequencer (480 active lines in high-function mode, 400 centred lines in CGA emulation); horizontal timing is fixed (the firmware's values give the same 640/820 pels in both modes). |
-| FPGA build, original board | **Fits and meets timing**: 5,633 / 7,680 logic cells (73%), 22 / 32 block RAMs, 105 / 107 I/O, 35.1 MHz achieved (nextpnr; icetime 33.4 MHz) vs 25 MHz required. |
-| FPGA build, HDMI board | **Fits and meets timing**: 5,696 / 7,680 logic cells (74%), 22 / 32 block RAMs, 105 / 107 I/O, 34.1 MHz achieved (icetime 32.9 MHz). |
+| FPGA build, original board | **Fits and meets timing**: 5,654 / 7,680 logic cells (73%), 22 / 32 block RAMs, 105 / 107 I/O, 35.3 MHz achieved (nextpnr; icetime 33.4 MHz) vs 25 MHz required. |
+| FPGA build, HDMI board | **Fits and meets timing**: 5,686 / 7,680 logic cells (74%), 22 / 32 block RAMs, 105 / 107 I/O, 34.2 MHz achieved (icetime 32.8 MHz). |
 | TTL (RGBI) connector | Held idle (all low, no sync): the PGC's 30 kHz timing is unsafe for 15 kHz CGA monitors. See [Video outputs and monitor safety](#video-outputs-and-monitor-safety). |
 | Real hardware | **Not yet tested on a board.** |
 | IBM diagnostics | **Pass (co-simulation).** The PGC test module of the IBM PC/XT diagnostics 2.08 runs on an emulated PC against the RTL and reports no error, with the CGA emulator jumper on and off. That covers all of its automatic tests, including the three 8088 programs it loads into the PGC (interrupt and video timing, LUT, display memory with write modes and nibble enables) and the emulator RAM bank test. See [IBM diagnostics](#ibm-diagnostics). MAME's PGC emulation fails this test. |
@@ -87,6 +87,7 @@ Put them in `verilog/pgc_roms/` (ignored by git).
 
 ```bash
 make -f pgc.mk                  # pgc_build/pgc_top.bin (+ timing report)
+                                # options: COMM_ALT=1, CPU_TURBO_MHZ=n, CPU_TURBO_T=n
 make -f pgc.mk sim              # pgc_build/obj_dir/Vpgc_core
 make -f pgc.mk run-sim SIM_ARGS="--cmd 'CA ' --cmd 'CLEARS 1 COLOR 14 CIRCLE 150 ' --settle-frames 40"
 make -f pgc.mk multiboot        # pgc_build/isavideo_pgc.binm: MDA70, MDA, CGA, PGC
@@ -100,6 +101,16 @@ into `build/`, then appends the PGC as **image 3**, which the board selects
 with **switches 3 and 4 both closed** (the slot the original README lists as
 "not used"). `prog-fw` only erases and writes the last 64KB of the 1MB flash,
 so it does not disturb the bitstreams (and vice versa).
+
+The PGC using most of the FPGA does not get in the way of multiboot. An
+iCE40 bitstream always configures the whole array, so its size depends only
+on the device, not on how much logic is used: the original MDA and CGA
+images are built for the same `hx8k` array (the original Makefile already
+does this) and are 135,100 bytes each, exactly like the PGC's. At power-up
+the FPGA loads one complete image, chosen by switches 3 and 4 (`icemulti
+-c`, cold boot), so only one design is ever in the chip. The four-image
+file is 540,560 bytes (images at 0x0000A0, 0x02105C, 0x042018 and 0x062FD4),
+which leaves 0x084090-0x0EFFFF free below the PGC firmware at 0x0F0000.
 
 The simulation writes `pgc_sim_video.ppm` (a frame grabbed from the RGB/sync
 outputs) and `pgc_sim_fb.pgm` (the raw framebuffer) into `pgc_build/`.
@@ -183,10 +194,36 @@ used with a different top-level option (`-DPGC_HDMI`) and pin file
 | Switch | Open | Closed |
 |---|---|---|
 | 1 | CGA emulator off: no B8000 / 3Dx decode, and the firmware stays in high-function mode. Use this when another CGA/EGA/VGA card is installed | CGA emulator on: the firmware boots into CGA emulation (like the real card) until the host requests high-function display (C630C = 0) |
-| 2 | communication area at C6000 | communication area at C6400 |
+| 2 | 8088 at the original 8 MHz (exact timing; IBM's diagnostic passes) | 8088 overclocked: by default about 2.2x (see below). Can be flipped while running |
 | 3, 4 | (bitstream select) | both closed = PGC |
 
 Switch 1 is the real card's jumper W1, which the firmware reads (bit 7 of 38001).
+
+There are only two switches for the PGC (3 and 4 must both be closed to
+select its bitstream), so the card's other jumper, W2 (communication area at
+C6400 instead of C6000, for a second PGC or a conflicting ROM), is a build
+option instead: `make -f pgc.mk COMM_ALT=1`.
+
+**CPU speed.** With switch 2 open the soft 8088 runs at 8.000 MHz with
+8088 bus timing, like the real card. Closed, it uses the build options
+`CPU_TURBO_MHZ` (CPU clock, 8-25, default 25) and `CPU_TURBO_T` (minimum bus
+cycle in CPU clocks: 4 = 8088 timing, 0 = as fast as the memory answers, the
+default). Measured with IBM's timing loop:
+
+| Switch 2 | Build options | Loop passes per frame | Speed |
+|---|---|---|---|
+| open | (any) | 2560 | 1.0x (real PGC: 2432-2736) |
+| closed | `CPU_TURBO_MHZ=12 CPU_TURBO_T=4` (a 12 MHz 8088) | 3841 | 1.5x |
+| closed | `CPU_TURBO_MHZ=16 CPU_TURBO_T=4` (a 16 MHz 8088) | 4756 | 1.9x |
+| closed | `CPU_TURBO_MHZ=25 CPU_TURBO_T=0` (default, maximum) | 5703 | 2.2x |
+
+How much drawing speeds up depends on the command: four circles and three
+lines take 92 ms at 8 MHz and 48 ms at maximum (1.9x), but a full-screen
+`CLEARS` hardly changes (it is limited by the fill hardware and SRAM, about
+113 ms). The firmware's start-up also gets shorter (self test done after
+0.18 s instead of 0.30 s). IBM's diagnostic fails its timing test when
+overclocked (error 0Eh, CPU too fast); everything else in it passes at full
+speed. Software that times the PGC itself could also behave differently.
 
 ### Video outputs and monitor safety
 
@@ -288,6 +325,8 @@ hardware and the firmware reprograms the emulator from them.
   PGC's CPUCLK), and every byte transferred takes at least 4 CPU clocks
   (T1-T4), so instruction timing follows an 8 MHz 8088. IBM's diagnostic
   checks this (unthrottled, the core ran its timing loop 2.2x too fast).
+  DIP switch 2 selects the overclocked setting instead (see
+  [Switches](#switches-pgc-bitstream)).
 * **SRAM** (single 8-bit, 10 ns): one-cycle reads, two-cycle writes, shared by
   the boot loader, the host, video refresh and the CPU, in that priority order
   (video jumps ahead of the CPU when its line fetch falls behind schedule).
@@ -367,7 +406,7 @@ driven during INTA (so vector 40h-7Fh). The 8088 TEST pin is HSYNC.
 | 3D0-3DF | CGA registers (switch 1 closed), all readable: even 3D0-3D6 = RAM 0x3D0-0x3D6, and the byte also loads the 6845 index latch (on reads too); odd 3D1-3D7 = 6845 data via RAM 0x3E0 + index; 3D8-3DF via RAM 0x3D8; 3DA = live status (bit 0 horizontal display inactive, bit 3 vertical blanking) |
 
 The communication area is 1KB (the card forces A10 low for host accesses);
-switch 2 moves it to C6400. The PGC never interrupts the host and never masters
+the build option `COMM_ALT=1` moves it to C6400. The PGC never interrupts the host and never masters
 the bus, so the board's lack of an IRQ line does not matter.
 
 ## Findings from the logic diagrams and firmware
@@ -522,8 +561,8 @@ as the original Makefile already does):
 | `cga_top` (original) | 970 / 7680 | 10 / 32 | 80 MHz |
 | `mda_top` (original) | 739 / 7680 | 8 / 32 | 100 MHz |
 | z8086 alone | 3,703 / 7680 | 3 / 32 | 34.5 MHz |
-| `pgc_top` (original board) | 5,633 / 7680 | 22 / 32 | 35.1 MHz (25 MHz needed) |
-| `pgc_top` with `-DPGC_HDMI` (HDMI board) | 5,696 / 7680 | 22 / 32 | 34.1 MHz |
+| `pgc_top` (original board) | 5,654 / 7680 | 22 / 32 | 35.3 MHz (25 MHz needed) |
+| `pgc_top` with `-DPGC_HDMI` (HDMI board) | 5,686 / 7680 | 22 / 32 | 34.2 MHz |
 
 The PGC does not fit the official 3,520-cell HX4K configuration; it relies on
 the full 7,680-cell array of the HX4K/HX8K die.
@@ -659,6 +698,8 @@ to C6000, sets C6309 = FFh and the FIFO write pointer, and the firmware's
 command processor starts it. The programs report through C630A and jump back
 to the firmware (FFFF:0008).
 
+`--turbo` runs it with switch 2 closed (the timing test then fails with
+0Eh; add `--skip 34F` to run the rest at full speed, which passes),
 `--verbose` logs every framework call and the communication flags,
 `--log-cmds FILE` records the bus traffic (it can be replayed into the model),
 `--snap PREFIX` saves the final video frame, and `PGC_COUNT=0x280B4` (a

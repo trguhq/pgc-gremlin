@@ -10,11 +10,17 @@
 // frame). z8086 executes one microcode step per clock and finishes a bus
 // cycle as soon as the memory answers, so at 25 MHz it is more than twice
 // as fast. The wrapper therefore
-//   * runs z8086 on a clock enable at CE_NUM/CE_DEN of clk (8.000 MHz from
-//     25 MHz: 8 enables every 25 clocks), and
-//   * lets every bus transfer take at least T_PER_BYTE CPU clocks per byte
+//   * runs z8086 on a clock enable at EXACT_MHZ/CLK_MHZ of clk (8.000 MHz
+//     from 25 MHz: 8 enables every 25 clocks), and
+//   * lets every bus transfer take at least EXACT_T CPU clocks per byte
 //     (the 8088's T1-T4), counted from the clock that issued it, so a word
 //     takes two 8088 bus cycles. Slower memory simply adds wait states.
+//
+// Overclocking: while `turbo` is high (DIP switch 2 closed) it uses
+// TURBO_MHZ and TURBO_T instead. The default, 25 MHz with no minimum bus
+// cycle (TURBO_T = 0: as fast as the memory answers), runs about 2.2 times
+// as fast as the original. The input may change at any time; IBM's
+// diagnostic then reports the CPU as too fast (timing test, error 0Eh).
 //
 // Local bus protocol (to pgc_core):
 //   lb_req is held high with lb_addr/lb_wr/lb_wdata stable until pgc_core
@@ -26,12 +32,15 @@
 //
 `default_nettype none
 module pgc_cpu #(
-    parameter CE_NUM = 8,           // CPU clock = clk * CE_NUM / CE_DEN
-    parameter CE_DEN = 25,
-    parameter T_PER_BYTE = 4        // 8088 bus cycle, in CPU clocks
+    parameter CLK_MHZ = 25,         // clk frequency in MHz
+    parameter EXACT_MHZ = 8,        // the PGC's 8088
+    parameter EXACT_T = 4,          // 8088 bus cycle, in CPU clocks
+    parameter TURBO_MHZ = 25,       // overclocked (turbo = 1): up to CLK_MHZ
+    parameter TURBO_T = 0           //   minimum bus cycle; 0 = memory speed
 ) (
     input clk,
     input reset,
+    input turbo,                    // asynchronous (DIP switch)
 
     // Local bus master
     output reg lb_req,
@@ -63,19 +72,36 @@ module pgc_cpu #(
     assign dbg_addr = c_addr;
 
     // ------------------------------------------------------------------
-    // CPU clock enable: CE_NUM pulses every CE_DEN clocks, evenly spread
+    // CPU clock enable: ce_num pulses every CLK_MHZ clocks, evenly spread
     // ------------------------------------------------------------------
+    reg [1:0] turbo_s = 2'b00;      // synchronizer
+    wire fast = turbo_s[1];
+    wire [6:0] ce_num = fast ? TURBO_MHZ : EXACT_MHZ;
     reg [6:0] ce_acc = 7'd0;
     reg ce = 1'b0;
     always @(posedge clk) begin
-        if (ce_acc + CE_NUM >= CE_DEN) begin
-            ce_acc <= ce_acc + CE_NUM - CE_DEN;
+        turbo_s <= {turbo_s[0], turbo};
+        if (ce_acc + ce_num >= CLK_MHZ) begin
+            ce_acc <= ce_acc + ce_num - CLK_MHZ;
             ce <= 1'b1;
         end else begin
-            ce_acc <= ce_acc + CE_NUM;
+            ce_acc <= ce_acc + ce_num;
             ce <= 1'b0;
         end
     end
+
+    // CPU clocks after the issuing one before ready may be given: one byte
+    // takes T clocks (T1..T4 -> ready seen at the end of clock T-1), a word
+    // 2T; 0 when there is no minimum
+    function [3:0] min_clocks(input integer t, input word);
+        integer n;
+        begin
+            n = word ? 2 * t - 2 : t - 2;
+            min_clocks = (n > 0) ? n : 0;
+        end
+    endfunction
+    wire [3:0] need_b = fast ? min_clocks(TURBO_T, 1'b0) : min_clocks(EXACT_T, 1'b0);
+    wire [3:0] need_w = fast ? min_clocks(TURBO_T, 1'b1) : min_clocks(EXACT_T, 1'b1);
 
     z8086 cpu (
         .clk(clk),
@@ -131,13 +157,13 @@ module pgc_cpu #(
                         // Interrupt acknowledge (two INTA cycles on the 8088)
                         c_din <= {8'h00, int_vector};
                         int_ack <= 1'b1;
-                        need <= 2 * T_PER_BYTE - 2;
+                        need <= need_w;
                         state <= S_DONE;
                     end else if ((c_rd | c_wr) & c_io) begin
                         // The PGC 8088 has no I/O-mapped peripherals.
                         c_din <= 16'hFFFF;
                         io_access <= 1'b1;
-                        need <= T_PER_BYTE - 2;
+                        need <= need_b;
                         state <= S_DONE;
                     end else if (c_rd | c_wr) begin
                         lb_req <= 1'b1;
@@ -146,7 +172,7 @@ module pgc_cpu #(
                         lb_wdata <= c_dout[7:0];
                         hi_wdata <= c_dout[15:8];
                         word_q <= c_word;
-                        need <= c_word ? 2 * T_PER_BYTE - 2 : T_PER_BYTE - 2;
+                        need <= c_word ? need_w : need_b;
                         state <= S_B0;
                     end
                 end

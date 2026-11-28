@@ -16,8 +16,11 @@
 //
 // Usage: Vpgc_core --fw pgc_fw.bin [--cmd "ascii commands"]... [--out prefix]
 //                  [--max-boot-cycles N] [--settle-frames N] [--progress N]
-//                  [--emu] [--hf] [--cga-mode 1|3|4|6]
-//        Vpgc_core --fw pgc_fw.bin --server [--emu]
+//                  [--emu] [--hf] [--cga-mode 1|3|4|6] [--turbo]
+//        Vpgc_core --fw pgc_fw.bin --server [--emu] [--turbo]
+//
+// --turbo: DIP switch 2 closed, overclocked 8088 (default: the original
+// 8 MHz).
 //
 // --server: after the firmware is loaded, take host bus cycles from stdin
 // (used by pgc_diag.py to run the IBM diagnostic against the RTL). One
@@ -397,6 +400,7 @@ int main(int argc, char **argv) {
     bool emu = false;
     int cga_mode = 0;
     bool server = false;
+    bool turbo = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--fw" && i + 1 < argc) fw = argv[++i];
@@ -408,6 +412,7 @@ int main(int argc, char **argv) {
         else if (a == "--hf") hf = true;
         else if (a == "--emu") emu = true;
         else if (a == "--server") server = true;
+        else if (a == "--turbo") turbo = true;
         else if (a == "--cga-mode" && i + 1 < argc) { cga_mode = atoi(argv[++i]); emu = true; }
     }
 
@@ -425,6 +430,7 @@ int main(int argc, char **argv) {
     top->bus_a = 0;
     top->emu_enable = emu;              // switch 1: CGA emulator jumper
     top->comm_alt = 0;
+    top->cpu_turbo = turbo;             // switch 2: overclocked CPU
     top->reset = 1;
     run(20);
     top->reset = 0;
