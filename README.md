@@ -134,12 +134,26 @@ used with a different top-level option (`-DPGC_HDMI`) and pin file
 * The **VGA connector** shows the full PGC palette, as on the original board.
 * The **HDMI connector** gets the same 640x480 picture at the PGC's native
   timing with a 25 MHz pixel clock. Colour is limited by the board, not the
-  logic: the FPGA reaches the TFP410 through only five colour lines, and per
-  the board's schematic (rev 2.4) the other 19 of the transmitter's 24 data
-  inputs are tied to ground (its configuration pins are strapped too). So
-  each pixel can only be one of 32 colours: four levels per channel (00, 40,
-  B0, F0) with red and blue sharing one intensity bit. **True 12-bit colour
-  per pixel is not possible on this board's HDMI port.**
+  logic or the transmitter (the TFP410 itself takes 24-bit colour). The HDMI
+  board was designed for the CGA and MDA bitstreams, so the FPGA reaches the
+  TFP410 only through the five colour lines that drive the original board's
+  RGBI connector: red, green, blue, a shared intensity and a second green
+  intensity. Per the board's schematic (rev 2.4) they are wired to the
+  transmitter's 8-bit channel inputs as
+
+  ```
+  red   DATA23..16 = RED, INT,     RED, RED, 0, 0, 0, 0
+  green DATA15..8  = GRN, GRN_INT, GRN, GRN, 0, 0, 0, 0
+  blue  DATA7..0   = BLU, INT,     BLU, BLU, 0, 0, 0, 0
+  ```
+
+  and the other 19 of its 24 data inputs are tied to ground (its
+  configuration pins are strapped too). So each pixel can only be one of 32
+  colours: four levels per channel (00, 40, B0, F0) with red and blue sharing
+  one intensity bit. That covers CGA's 16 colours and MDA, which is what the
+  board is for, but the PGC's palette has 4 bits per channel (4096 colours)
+  and most of its entries have no exact match. **True 12-bit colour per pixel
+  is not possible on this board's HDMI port.**
 * To show the PGC's full range anyway, `pgc_hdmiport.v` uses **ordered
   dithering**. The native levels stand for the 4-bit values 0, 5, 10 and 15,
   exactly the CGA levels, so every CGA colour stays solid. Every other value
@@ -158,7 +172,13 @@ used with a different top-level option (`-DPGC_HDMI`) and pin file
   uneven, and some colours cannot be made at all because of the shared
   intensity bit. For example, a dark blue needs blue at 40, which also turns
   red's 40 on. Build with `HDMI_DITHER=0` for plain rounding to the nearest
-  of the 32 colours instead.
+  of the 32 colours instead (no patterns, but visible banding).
+* **For exact colour**, use the VGA connector, which this board also has.
+  Exact colour over HDMI would need hardware changes: at least 12 of the
+  TFP410's data inputs (4 per channel) driven by the FPGA instead of tied to
+  ground. The FPGA has only 2 spare I/O pins in this design (105 of 107 used),
+  so a revised board would have to share the VGA DAC's top bits with the
+  transmitter or give up the VGA output.
 * Multiboot: the HDMI project's images 0-2 (MDA 70Hz, CGA 70Hz, CGA 60Hz) are
   built from a checkout of that project (`HDMI_GG`) and the PGC replaces its
   image 3 (the CGA overscan debug mode), again selected with switches 3 and 4
