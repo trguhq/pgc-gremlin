@@ -9,6 +9,8 @@
 #   make -f pgc.mk multiboot  # 4-image flash file: MDA70, MDA, CGA, PGC
 #   make -f pgc.mk prog       # program the multiboot image (iceprog)
 #   make -f pgc.mk prog-fw    # program the IBM PGC firmware into the flash
+#   make -f pgc.mk diag DIAG_IMG=DIAG208.IMG
+#                             # run the IBM diagnostics' PGC test on the RTL
 #
 # Boards (BOARD=...):
 #   vga   (default) the original Graphics Gremlin: pgc.pcf -> pgc_top.bin
@@ -80,7 +82,7 @@ PGC_SOURCES = pgc_top.v pgc_hdmiport.v $(PGC_CORE_SOURCES)
 
 ORIG_IMAGES = mda70_top mda_top cga_top
 
-.PHONY: all z8086 sim run-sim multiboot prog prog-fw test-hdmi clean-pgc
+.PHONY: all z8086 sim run-sim diag multiboot prog prog-fw test-hdmi clean-pgc
 
 all: $(PGC_ODIR)/$(PGC_IMG).bin $(PGC_ODIR)/$(PGC_IMG).rpt
 
@@ -170,6 +172,18 @@ $(PGC_ODIR)/obj_dir/Vpgc_core: $(PGC_CORE_SOURCES) pgc_sim.cpp $(Z8086_DIR)/.pat
 
 run-sim: sim $(PGC_ODIR)/pgc_fw.bin
 	cd $(PGC_ODIR) && ./obj_dir/Vpgc_core --fw pgc_fw.bin $(SIM_ARGS)
+
+# IBM PC/XT diagnostics (2.08) PGC test, run against the RTL: the host side on
+# the unicorn CPU emulator (pip install unicorn), the PGC side on the Verilator
+# model. Give the diagnostics disk image (DIAG_IMG) or the module US1PGC.DGS
+# (DIAG_DGS); neither is in this repository (IBM copyright).
+PYTHON     ?= python3
+DIAG_IMG   ?=
+DIAG_DGS   ?=
+DIAG_ARGS  ?=
+
+diag: sim $(PGC_ODIR)/pgc_fw.bin
+	$(PYTHON) pgc_diag.py $(if $(DIAG_DGS),--dgs $(DIAG_DGS),--img $(DIAG_IMG)) $(DIAG_ARGS)
 
 # HDMI board output stage: dithering / colour checks and a 4096-colour chart
 # (pgc_build/pgc_hdmi_chart.ppm), with Icarus Verilog

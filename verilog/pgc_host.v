@@ -10,9 +10,14 @@
 //   * 3D0-3DF     : CGA registers, when the emulator is enabled. As on the
 //                   processor card (U5/U8/U9), host accesses land in the
 //                   PGC's local RAM, where the firmware picks them up:
-//                     write 3D0/3D2/3D4/3D6 -> 5-bit 6845 index latch only
-//                     3D1/3D3/3D5/3D7       -> RAM 0x3E0 + index
-//                     3D8-3DF               -> RAM 0x3D8-0x3DF
+//                     3D0/3D2/3D4/3D6 -> RAM 0x3D0-0x3D6 (the host
+//                                        address); the data byte also
+//                                        clocks the 5-bit 6845 index latch
+//                                        (U9), on reads too
+//                     3D1/3D3/3D5/3D7 -> RAM 0x3E0 + index
+//                     3D8-3DF         -> RAM 0x3D8-0x3DF
+//                   (the IBM diagnostic detects the emulator by writing
+//                   55h/AAh to C63D4 and reading them back from port 3D4)
 //                   3DA reads come from hardware (U28): D0 = horizontal
 //                   display inactive, D3 = vertical blanking; D1/D2 float.
 //
@@ -80,8 +85,9 @@ module pgc_host #(
     wire mem_eram = emu_enable & (bus_a[19:15] == 5'b10111);         // B8000-BFFFF
     wire io_cga   = emu_enable & ~bus_aen & (bus_a[15:4] == 12'h03D);
 
-    // Even 3D0-3D6 (index latch) is write-only; everything else is readable.
-    wire io_readable = io_cga & (bus_a[3] | bus_a[0]);
+    // Every 3Dx port reads back (3DA from the status buffer, the rest from
+    // the local RAM).
+    wire io_readable = io_cga;
     assign bus_dir = ((mem_comm | mem_eram) & ~bus_memr_l) |
                      (io_readable & ~bus_ior_l);
 
@@ -118,6 +124,15 @@ module pgc_host #(
     reg [19:0] a_q;
     reg [4:0] crtc_index = 5'd0;
     reg wait_hold = 1'b0;
+    reg rd_even = 1'b0;             // read of 3D0/2/4/6: reload the index latch
+
+    // Local RAM address of a 3Dx port
+    function [10:0] io_ram_addr(input [3:0] a, input [4:0] idx);
+        if (a[3] | ~a[0])
+            io_ram_addr = {7'b0111101, a};          // 0x3D0 + n (even, 3D8-3DF)
+        else
+            io_ram_addr = {6'b011111, idx};         // 0x3E0 + index
+    endfunction
 
     wire [7:0] status_3da = {4'b1111, stat_vretrace, 2'b11, stat_retrace};
 
@@ -164,8 +179,8 @@ module pgc_host #(
                         a_q <= bus_a;
                         if (bus_a[3:0] != 4'hA) begin
                             comm_en <= 1'b1;
-                            comm_addr <= bus_a[3] ? {8'b01111011, bus_a[2:0]} :   // 0x3D8 + n
-                                                    {6'b011111, crtc_index};      // 0x3E0 + index
+                            comm_addr <= io_ram_addr(bus_a[3:0], crtc_index);
+                            rd_even <= ~bus_a[3] & ~bus_a[0];
                             st <= S_COMM_RD;
                         end
                     end else if (iow_fall & io_cga) begin
@@ -201,17 +216,9 @@ module pgc_host #(
                                 comm_en <= 1'b1;
                                 comm_we <= 1'b1;
                                 comm_wdata <= bus_din;
-                                if (a_q[3] == 1'b0 && a_q[0] == 1'b0) begin
-                                    // 6845 index register: latch only
-                                    crtc_index <= bus_din[4:0];
-                                    comm_en <= 1'b0;
-                                    comm_we <= 1'b0;
-                                end else if (a_q[3] == 1'b0) begin
-                                    // 6845 data register -> 0x3E0 + index
-                                    comm_addr <= {6'b011111, crtc_index};
-                                end else begin
-                                    comm_addr <= {8'b01111011, a_q[2:0]};   // 0x3D8 + n
-                                end
+                                comm_addr <= io_ram_addr(a_q[3:0], crtc_index);
+                                if (a_q[3] == 1'b0 && a_q[0] == 1'b0)
+                                    crtc_index <= bus_din[4:0];     // 6845 index
                                 st <= S_IDLE;
                             end
                         endcase
@@ -224,6 +231,9 @@ module pgc_host #(
                 end
                 S_COMM_RD2: begin
                     bus_dout <= comm_rdata;
+                    if (rd_even)
+                        crtc_index <= comm_rdata[4:0];
+                    rd_even <= 1'b0;
                     st <= S_IDLE;
                 end
                 S_SRAM: begin

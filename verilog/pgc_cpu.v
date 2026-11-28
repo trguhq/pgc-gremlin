@@ -5,6 +5,17 @@
 // its 16-bit bus into one or two 8-bit "local bus" transfers, the way the
 // real PGC's 8088 sees the world.
 //
+// Speed: the PGC's 8088 runs at 8 MHz (CPUCLK) on an 8-bit bus, and the
+// IBM diagnostic measures it (an empty loop must run 2432-2736 times per
+// frame). z8086 executes one microcode step per clock and finishes a bus
+// cycle as soon as the memory answers, so at 25 MHz it is more than twice
+// as fast. The wrapper therefore
+//   * runs z8086 on a clock enable at CE_NUM/CE_DEN of clk (8.000 MHz from
+//     25 MHz: 8 enables every 25 clocks), and
+//   * lets every bus transfer take at least T_PER_BYTE CPU clocks per byte
+//     (the 8088's T1-T4), counted from the clock that issued it, so a word
+//     takes two 8088 bus cycles. Slower memory simply adds wait states.
+//
 // Local bus protocol (to pgc_core):
 //   lb_req is held high with lb_addr/lb_wr/lb_wdata stable until pgc_core
 //   pulses lb_ack for one cycle. For reads, lb_rdata is valid while lb_ack
@@ -14,7 +25,11 @@
 // International License, like the rest of the Graphics Gremlin.
 //
 `default_nettype none
-module pgc_cpu(
+module pgc_cpu #(
+    parameter CE_NUM = 8,           // CPU clock = clk * CE_NUM / CE_DEN
+    parameter CE_DEN = 25,
+    parameter T_PER_BYTE = 4        // 8088 bus cycle, in CPU clocks
+) (
     input clk,
     input reset,
 
@@ -43,12 +58,28 @@ module pgc_cpu(
     wire [15:0] c_dout;
     reg  [15:0] c_din = 16'h0000;
     wire c_rd, c_wr, c_io, c_word, c_inta;
-    reg  c_ready = 1'b0;
+    wire c_ready;
 
     assign dbg_addr = c_addr;
 
+    // ------------------------------------------------------------------
+    // CPU clock enable: CE_NUM pulses every CE_DEN clocks, evenly spread
+    // ------------------------------------------------------------------
+    reg [6:0] ce_acc = 7'd0;
+    reg ce = 1'b0;
+    always @(posedge clk) begin
+        if (ce_acc + CE_NUM >= CE_DEN) begin
+            ce_acc <= ce_acc + CE_NUM - CE_DEN;
+            ce <= 1'b1;
+        end else begin
+            ce_acc <= ce_acc + CE_NUM;
+            ce <= 1'b0;
+        end
+    end
+
     z8086 cpu (
         .clk(clk),
+        .ce(ce),
         .reset_n(~reset),
         .addr(c_addr),
         .din(c_din),
@@ -64,34 +95,50 @@ module pgc_cpu(
         .inta(c_inta)
     );
 
+    // ------------------------------------------------------------------
+    // Bus adapter. z8086 raises rd/wr/inta for one CPU clock and then waits
+    // for ready, which it samples at its clock enable. A request is taken
+    // in the first clk cycle it is visible; ready is given at the enable
+    // that ends CPU clock number `need` after the one that issued it (or
+    // later, when the memory is slower).
+    // ------------------------------------------------------------------
     localparam S_IDLE = 2'd0;
     localparam S_B0   = 2'd1;
     localparam S_B1   = 2'd2;
+    localparam S_DONE = 2'd3;
 
     reg [1:0] state = S_IDLE;
     reg word_q;
     reg [7:0] hi_wdata;
+    reg [3:0] nce;                  // CPU clocks since the request was taken
+    reg [3:0] need;
+
+    assign c_ready = ce & (state == S_DONE) & (nce >= need);
 
     always @(posedge clk) begin
-        c_ready <= 1'b0;
         int_ack <= 1'b0;
         io_access <= 1'b0;
         if (reset) begin
             state <= S_IDLE;
             lb_req <= 1'b0;
         end else begin
+            if (state != S_IDLE && ce && nce != 4'hF)
+                nce <= nce + 4'd1;
             case (state)
                 S_IDLE: begin
+                    nce <= 4'd0;
                     if (c_inta) begin
-                        // Interrupt acknowledge: supply the vector number.
+                        // Interrupt acknowledge (two INTA cycles on the 8088)
                         c_din <= {8'h00, int_vector};
-                        c_ready <= 1'b1;
                         int_ack <= 1'b1;
+                        need <= 2 * T_PER_BYTE - 2;
+                        state <= S_DONE;
                     end else if ((c_rd | c_wr) & c_io) begin
                         // The PGC 8088 has no I/O-mapped peripherals.
                         c_din <= 16'hFFFF;
-                        c_ready <= 1'b1;
                         io_access <= 1'b1;
+                        need <= T_PER_BYTE - 2;
+                        state <= S_DONE;
                     end else if (c_rd | c_wr) begin
                         lb_req <= 1'b1;
                         lb_addr <= c_addr;
@@ -99,6 +146,7 @@ module pgc_cpu(
                         lb_wdata <= c_dout[7:0];
                         hi_wdata <= c_dout[15:8];
                         word_q <= c_word;
+                        need <= c_word ? 2 * T_PER_BYTE - 2 : T_PER_BYTE - 2;
                         state <= S_B0;
                     end
                 end
@@ -112,8 +160,7 @@ module pgc_cpu(
                         end else begin
                             lb_req <= 1'b0;
                             c_din[15:8] <= 8'h00;
-                            c_ready <= 1'b1;
-                            state <= S_IDLE;
+                            state <= S_DONE;
                         end
                     end
                 end
@@ -121,9 +168,12 @@ module pgc_cpu(
                     if (lb_ack) begin
                         c_din[15:8] <= lb_rdata;
                         lb_req <= 1'b0;
-                        c_ready <= 1'b1;
-                        state <= S_IDLE;
+                        state <= S_DONE;
                     end
+                end
+                S_DONE: begin
+                    if (c_ready)
+                        state <= S_IDLE;
                 end
                 default: state <= S_IDLE;
             endcase

@@ -107,48 +107,60 @@ module pgc_video #(
     // Raster timing
     // ------------------------------------------------------------------
     reg [9:0] h = 10'd0;
-    reg [9:0] v = 10'd0;
-    reg [9:0] v_act = 10'd480, v_sync_on = 10'd482, v_sync_off = 10'd484, v_total = 10'd508;
+    reg [9:0] v = 10'd0;            // line within the frame (0 = first active line)
 
-    // Vertical states from the state length memory
-    wire [9:0] sv1 = {2'b0, stateparam[9*8 +: 8]};
-    wire [9:0] sv2 = {2'b0, stateparam[10*8 +: 8]};
-    wire [9:0] sv3 = {2'b0, stateparam[11*8 +: 8]};
-    wire [9:0] sv4 = {2'b0, stateparam[12*8 +: 8]};
-    wire [9:0] sv5 = {2'b0, stateparam[13*8 +: 8]};
-    wire [9:0] sv6 = {2'b0, stateparam[14*8 +: 8]};
-    wire [9:0] sv7 = {2'b0, stateparam[15*8 +: 8]};
-    wire [9:0] n_act = sv6 + sv7 + sv1;
-    wire [9:0] n_son = n_act + sv2;
-    wire [9:0] n_soff = n_son + sv3;
-    wire [9:0] n_total = n_soff + sv4 + sv5;
-    wire n_ok = (sv1 != 0) && (sv3 != 0) && (sv6 != 0) && (sv7 != 0) &&
-                (n_act <= 10'd480) && (n_total >= 10'd300) && (n_total <= 10'd700);
+    // Vertical sequencer. The frame is the cycle of vertical states
+    // 6, 7, 1 (displayed lines), 2, 3 (sync), 4, 5. Like the PGC's
+    // sequencer, each state's length (in lines) is read from the state
+    // length memory when that state begins, so a new table takes effect
+    // state by state. (IBM's diagnostic loads timing tables and counts the
+    // lines between two vertical interrupts right afterwards; latching the
+    // whole table at frame start gives a short first frame and fails it.)
+    // A length of 0 (registers not written yet) uses the firmware's
+    // high-function value.
+    reg [2:0] vstate = 3'd6;
+    reg [7:0] vcnt = 8'd160;        // lines left in this state, this one included
 
+    function [7:0] vlen(input [2:0] st);
+        reg [7:0] r, d;
+        begin
+            r = stateparam[(8 + st) * 8 +: 8];
+            case (st)
+                3'd2, 3'd3: d = 8'd2;
+                3'd4, 3'd5: d = 8'd12;
+                default:    d = 8'd160;
+            endcase
+            vlen = (r != 8'd0) ? r : d;
+        end
+    endfunction
+
+    wire [2:0] vnext = (vstate == 3'd7) ? 3'd1 : vstate + 3'd1;
+    wire st_last = (vcnt == 8'd1);
+    wire v_shown = (vstate == 3'd6) || (vstate == 3'd7) || (vstate == 3'd1);
     wire h_end = (h == H_TOTAL - 1);
-    wire v_end = (v == v_total - 1);
+    wire v_end = (vstate == 3'd5) && st_last;     // last line of the frame
+    // Is the next line a displayed one?
+    wire next_shown = v_end || (vstate == 3'd6) || (vstate == 3'd7) ||
+                      ((vstate == 3'd1) && !st_last);
 
     always @(posedge clk) begin
         vblank_start <= 1'b0;
         if (reset) begin
             h <= 10'd0;
             v <= 10'd0;
+            vstate <= 3'd6;
+            vcnt <= vlen(3'd6);
         end else begin
             if (h_end) begin
                 h <= 10'd0;
-                if (v_end) begin
-                    v <= 10'd0;
-                    // New frame: take the vertical timing from the registers
-                    if (n_ok) begin
-                        v_act <= n_act;
-                        v_sync_on <= n_son;
-                        v_sync_off <= n_soff;
-                        v_total <= n_total;
-                    end
+                v <= v_end ? 10'd0 : v + 10'd1;
+                if (st_last) begin
+                    vstate <= vnext;
+                    vcnt <= vlen(vnext);
                 end else begin
-                    v <= v + 10'd1;
+                    vcnt <= vcnt - 8'd1;
                 end
-                if (v == v_act - 1)
+                if ((vstate == 3'd1) && st_last)
                     vblank_start <= 1'b1;
             end else begin
                 h <= h + 10'd1;
@@ -157,9 +169,9 @@ module pgc_video #(
     end
 
     assign in_hsync = (h >= H_SYNC_ON) && (h < H_SYNC_OFF);
-    assign in_vsync = (v >= v_sync_on) && (v < v_sync_off);
-    assign in_vblank = (v >= v_act);
-    assign disp_active = (h < H_ACTIVE) && (v < v_act);
+    assign in_vsync = (vstate == 3'd3);
+    assign in_vblank = !v_shown;
+    assign disp_active = (h < H_ACTIVE) && v_shown;
     assign h_inactive = (h >= H_ACTIVE);
 
     // ------------------------------------------------------------------
@@ -169,7 +181,7 @@ module pgc_video #(
     // after the grant) lands before the line changes.
     // ------------------------------------------------------------------
     wire [9:0] fetch_line = v_end ? 10'd0 : (v + 10'd1);
-    wire fetch_this_line = (fetch_line < v_act);
+    wire fetch_this_line = next_shown && (fetch_line < 10'd512);
     wire fetch_window = fetch_this_line && (h < H_TOTAL - 3);
 
     // High-function: 640 bytes per line ------------------------------------

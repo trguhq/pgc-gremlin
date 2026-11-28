@@ -1,8 +1,16 @@
 diff --git a/src/z8086/z8086.sv b/src/z8086/z8086.sv
-index 5bf8d4e..bb92fbd 100644
+index 5bf8d4e..af251e1 100644
 --- a/src/z8086/z8086.sv
 +++ b/src/z8086/z8086.sv
-@@ -19,6 +19,7 @@ module z8086 #(
+@@ -8,6 +8,7 @@ module z8086 #(
+     parameter bit POPF_HI_IS_F = 1'b1
+ ) (
+     input             clk,
++    input             ce,     // clock enable: the core advances on clk when ce=1 (added for PGC)
+     input             reset_n,
+     output reg [19:0] addr,  // physical address
+     input      [15:0] din,
+@@ -19,6 +20,7 @@ module z8086 #(
      input             ready, // memory or I/O operation is done
      input             intr,
      input             nmi,
@@ -10,7 +18,45 @@ index 5bf8d4e..bb92fbd 100644
      output reg        inta   // interrupt acknowledge, expects intr num on din and ready pulse
  );
  
-@@ -435,7 +436,9 @@ always @(posedge clk) begin
+@@ -146,6 +148,7 @@ wire       modrm_present = ~g_2br_not;
+ reg        g_alu_in_opcode;  // Column 12: an instruction with bits 5-3 specifying the ALU instruction.
+ reg        ea_uses_bp;       // rm that includes BP uses SS by default; [disp16] (mod==00 && rm==110) uses DS
+ reg        writes_memory;    // memory destination instruction has to end on a bus ucode (type 6)
++reg        no_wb;            // PGC fix: CMP/TEST with a memory operand, no write-back cycle
+ reg        MOD1;             // jump if 1 byte offset in effective address
+ reg        L8;               // byte instruction
+ reg        L8_aux;           // aux L8 for ALU and memory operations
+@@ -248,7 +251,7 @@ wire [19:0] bus_addr = {bus_seg, 4'b0000} + {4'b0000, bus_ind};
+ reg         bus_wait; // stall EU while a Type-6 bus operation is in flight
+ 
+ // Bus access control state machine
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (!reset_n) begin
+         // Reset state: CS=FFFFh, IP=0 (physical FFFF0h)
+         bus_state <= BUS_IDLE;
+@@ -278,7 +281,10 @@ always @(posedge clk) begin
+         // EU memory access start (type 6)
+         if (ROME & ~stall & T6) begin
+             automatic logic [15:0] segment;
+-            bus_pending <= 1'b1;
++            // PGC fix: the 8088 does not write the operand back for CMP
++            // and TEST (z8086 wrote the unchanged value, which loses a
++            // value another bus master stored in between)
++            bus_pending <= ~(uc[6] & no_wb);
+             bus_wr <= uc[6];
+             bus_inta <= uc[5];   // IRQ bit
+             bus_io <= 1'b0;
+@@ -425,7 +431,7 @@ assign     q_len =  q_rptr == q_wptr ? 3'd0 :
+ // arch_IP = IP - q_consumed - q_len
+ 
+ // Q ptr management
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (!reset_n) begin
+         q_rptr <= 0;
+         q_wptr <= 0;
+@@ -435,7 +441,9 @@ always @(posedge clk) begin
      end else begin
          // Q pop
          if (~q_empty & (
@@ -21,7 +67,74 @@ index 5bf8d4e..bb92fbd 100644
                (ROME & uc_s == LOC_Q & ~stall) | // source is Q
                (SC & ~g_1bl & modrm_present) // consume ModR/M at SC for this instruction
              )) begin   
-@@ -696,7 +699,7 @@ always @(posedge clk) begin
+@@ -489,7 +497,7 @@ assign RNI = ROME & ~RNI_null & ~bus_pending & ~bus_wait &
+ assign NXT = ROME & T1 & uc[0] & ~bus_pending & ~bus_wait & ~writes_memory;
+ wire uc_f = uc[10] == 1'b1;
+ 
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (EXEC & ~stall) begin
+         RNI_null <= 1'b0;
+         if (WB & M == LOC_OPR) RNI_null <= 1'b1;
+@@ -508,13 +516,13 @@ wire [4:0] t_mode_rm = t_mem ? {q_bus[7:6], q_bus[2:0]} :  // modrm: {mode[1:0],
+                                {uc_typ[1], uc[3:0]};    // jump/call: {is_call, dest[3:0]}
+ reg t_disp_not_r;
+ wire t_disp_not = SC ? ~(q_bus[7] ^ q_bus[6]) : t_disp_not_r;  // mode=00 or 11
+-always @(posedge clk) t_disp_not_r <= t_disp_not;
++always @(posedge clk) if (ce) t_disp_not_r <= t_disp_not;
+ wire t_mem_read_not = g_modrm_not;  // ModR/M byte exists and performs read/modify/write on its argument.
+ // translation ROM output: goes to {AR, CR} for modrm and jump/call
+ wire [12:0] t_out = translate(t_mem, t_mode_rm, t_disp_not, t_mem_read_not);  
+ 
+ // Loader state machine
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (!reset_n) begin
+         loader_state <= 2'd0;
+     end else begin
+@@ -542,7 +550,7 @@ end
+ assign stall = (ROME & q_empty & (EXEC & uc_s == LOC_Q)) | bus_wait | bus_pending;
+ assign L8_next = g_w & ~IR[0] | g_len1 & IR[1] | g_forcebyte | IR[7:3] == 5'b1011_0;    // byte instruction
+ assign L8_aux_next = (g_w & ~IR[0] | g_forcebyte | IR[7:3] == 5'b1011_0);
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (SC) begin 
+         L8 <= L8_next; 
+         L8_aux <= L8_aux_next; 
+@@ -556,11 +564,12 @@ end
+ // Stage 1 (SC | loader_state[1] & ~stall): u-addr -> microcode, CR++, set ROME=1
+ // Stage 2 (ROME & ~stall): execute microcode
+ //  - if jump, ROME=0 and load new u-addr
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (!reset_n) begin
+         ROME <= 1'b0;
+         dbg_first_done <= 1'b0;
+         not_halted <= 1'b1;
++        no_wb <= 1'b0;
+     end else begin
+         if (~stall | SC)
+             uc <= ucode_rom[uaddr][20:0];
+@@ -574,6 +583,7 @@ always @(posedge clk) begin
+ 
+         // First cycle: load new instruction
+         if (FC) begin                           
++            no_wb <= 1'b0;
+             if (interrupt_request & ~delay_interrupt) begin
+                 // On interrupt, go to 1r0000000.00ab 
+                 // ab: 00 (trap), 01 (NMI), 10 (INTR)
+@@ -624,6 +634,10 @@ always @(posedge clk) begin
+                      );                     
+                 if (IR[7:1] == 7'b1111_011 && q_bus[5:4] != 2'b01) writes_memory <= 1'b0; // TEST/MUL/DIV in GRP3a/b, no memory write
+                 if (IR == 8'hFF && q_bus[5:4] == 2'b10) writes_memory <= 1'b0; // JMP FAR rm
++                no_wb <= q_bus[7:6] != 2'b11 &
++                         (IR[7:1] == 7'b0011_100 |                         // CMP Eb/Ev,Gb/Gv
++                          IR[7:1] == 7'b1000_010 |                         // TEST Eb/Ev,Gb/Gv
++                          IR[7:2] == 6'b1000_00 & q_bus[5:3] == 3'b111);   // GRP1 CMP
+                 ea_uses_bp <= (q_bus[7:6] != 2'b11) &
+                                 (q_bus[2:0] == 3'b010 | q_bus[2:0] == 3'b011 |
+                                 (q_bus[2:0] == 3'b110 & q_bus[7:6] != 2'b00));
+@@ -696,7 +710,7 @@ always @(posedge clk) begin
                  6'b000_010: taken = L8;   // L8: byte instruction or B0-B7
                  6'b000_011: taken = ZF;   // Z
                  6'b000_100: taken = CNT != 4'd0; // NCZ, Not Counter Zero
@@ -30,7 +143,79 @@ index 5bf8d4e..bb92fbd 100644
                  6'b000_110: taken = OF;   // OF
                  6'b000_111: taken = CF;   // CY
                  6'b001_001: taken = ~F1;  // NF1: F1 flag is not active
-@@ -1269,51 +1272,51 @@ endfunction
+@@ -730,7 +744,7 @@ always @(posedge clk) begin
+ end
+ 
+ // prefix handling
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (!reset_n) begin
+         BPE <= 1'b0;
+         BPL <= 1'b0;
+@@ -768,7 +782,7 @@ always @* begin
+ end
+ 
+ // Interrupt delay (8086 interrupt bug)
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (SC & (g_prefix | 
+               IR[7:5] == 8'h17 |     // POP SS         
+               g_seg_reg_bits         // MOV sr,xxx
+@@ -779,7 +793,7 @@ end
+ //----------------------------------------------------------------- External Interrupt
+ 
+ // Sample external interrupts at instruction completion
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (~reset_n) begin
+         intr_pending <= 1'b0;
+         nmi_pending <= 1'b0;
+@@ -813,7 +827,7 @@ end
+ //----------------------------------------------------------------- Internal FFs
+ 
+ // Flag updates
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (ROME & ~stall) begin
+         if (uc_f) F <= F2;  // update flags from ALU
+         if (s_bus_rdy && uc_d == LOC_F) begin // setting F from s_bus
+@@ -863,7 +877,7 @@ always @(posedge clk) begin
+ end
+ 
+ // Loop counter
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (ROME & ~stall) begin
+         if (MAXC) CNT <= L8 ? 4'h7 : 4'hF;
+         if (NCZ) CNT <= CNT - 4'b1;
+@@ -871,7 +885,7 @@ always @(posedge clk) begin
+ end
+ 
+ // Internal condition flags
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (ROME & ~stall) begin
+         // NZ tests Z16. Z16 is updated when SIGMA is referenced as a move source.
+         // So to update Z16 only, one uses "SIGMA -> no dest" in microcode.
+@@ -882,7 +896,7 @@ end
+ //----------------------------------------------------------------- ALU
+ // ALU operations
+ reg [1:0] alu_src;
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (!reset_n) begin
+     end else begin
+         if (FC) begin
+@@ -916,7 +930,7 @@ alu alu (
+     .flags_out(F2)
+ );
+ 
+-always @(posedge clk) begin
++always @(posedge clk) if (ce) begin
+     if (SC) g_carry2 <= g_carry;       // late version of g_carry: updated *after* SC
+ end
+ 
+@@ -1269,51 +1283,51 @@ endfunction
  function automatic [12:0] translate(input is_mem, input [4:0] mode_rm, input disp_not, input mem_read_not);
      casez ({mode_rm, mem_read_not, is_mem, disp_not})
      // Memory addressing: {mode[1:0], rm[2:0], ?, is_mem=1, ?}

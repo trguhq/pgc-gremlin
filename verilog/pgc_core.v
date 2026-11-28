@@ -318,16 +318,27 @@ module pgc_core #(
     // ------------------------------------------------------------------
     // Local bus state machine
     // ------------------------------------------------------------------
-    localparam C_IDLE   = 3'd0;
-    localparam C_COMM   = 3'd1;
-    localparam C_COMM_W = 3'd2;
-    localparam C_SRAM   = 3'd3;
-    localparam C_SRAM_R = 3'd4;
-    localparam C_FILL   = 3'd5;
-    localparam C_LUTRD  = 3'd6;
-    localparam C_LUTRD2 = 3'd7;
+    localparam C_IDLE   = 4'd0;
+    localparam C_COMM   = 4'd1;
+    localparam C_COMM_W = 4'd2;
+    localparam C_SRAM   = 4'd3;
+    localparam C_SRAM_R = 4'd4;
+    localparam C_FILL   = 4'd5;
+    localparam C_LUTRD  = 4'd6;
+    localparam C_LUTRD2 = 4'd7;
+    localparam C_FRD    = 4'd8;     // nibble-masked write: read the pel
+    localparam C_FRD2   = 4'd9;     //   merge, then write it in C_FILL
 
-    reg [2:0] cst = C_IDLE;
+    reg [3:0] cst = C_IDLE;
+    // NIBBLE bits 2/1 enable the high/low nibble of CPU writes to display
+    // memory (memory card U58: separate high and low nibble WE per lane).
+    // With one of them off, every pel of the write is read, merged and
+    // written back. (IBM's display memory test checks this.)
+    wire nib_masked = (nibble_reg[2:1] != 2'b11);
+    reg [7:0] f_data;
+    function [7:0] nib_merge(input [7:0] old, input [7:0] d, input [1:0] en);
+        nib_merge = {en[1] ? d[7:4] : old[7:4], en[0] ? d[3:0] : old[3:0]};
+    endfunction
     reg [18:0] fbase;               // line base + first pel of the group
     reg [2:0] f_b, f_bhi;           // bank loop
     reg [1:0] f_j, f_jlo, f_jhi;    // lane loop
@@ -378,9 +389,10 @@ module pgc_core #(
                             c_addr <= VRAM_BASE + vline_base + {9'd0, vgroup} +
                                       {14'd0, fb_lo, 2'b00} + {17'd0, fj_lo};
                             c_wdata <= lb_wdata;
-                            c_we <= 1'b1;
+                            f_data <= lb_wdata;
+                            c_we <= ~nib_masked;
                             c_req <= 1'b1;
-                            cst <= C_FILL;
+                            cst <= nib_masked ? C_FRD : C_FILL;
                         end else if (lb_wr) begin
                             lb_ack <= 1'b1;             // x >= 640: dropped
                         end else if (vx_ok) begin
@@ -502,7 +514,25 @@ module pgc_core #(
                             f_b <= f_b_next;
                             f_j <= f_j_next;
                             c_addr <= f_addr_next;
+                            if (nib_masked) begin
+                                c_we <= 1'b0;
+                                cst <= C_FRD;
+                            end
                         end
+                    end
+                end
+                C_FRD: begin
+                    if (c_gnt) begin
+                        c_req <= 1'b0;
+                        cst <= C_FRD2;
+                    end
+                end
+                C_FRD2: begin
+                    if (c_rvalid) begin
+                        c_wdata <= nib_merge(sram_rdata, f_data, nibble_reg[2:1]);
+                        c_we <= 1'b1;
+                        c_req <= 1'b1;
+                        cst <= C_FILL;
                     end
                 end
 

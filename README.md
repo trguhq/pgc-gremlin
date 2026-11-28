@@ -41,15 +41,16 @@ Work in progress. As of this commit:
 | IBM firmware boots on the FPGA design | **Yes (simulation).** The unmodified 1984 IBM firmware is copied from SPI flash into SRAM, boots on a soft 8088, and its own power-on self test reports pass (`C63FB-C63FE = A5 5A 55 AA`). |
 | High-function graphics (640x480x8) | **Works in simulation.** ASCII commands sent through the documented FIFO protocol draw correctly; palette (`LUT`) changes appear on the VGA pins. |
 | Hardware model | Follows the processor/memory/emulator card **logic diagrams**, not MAME (see [Findings](#findings-from-the-logic-diagrams-and-firmware)). |
-| Vertical-retrace interrupt, TEST pin | Implemented. Required fixing an interrupt bug in the z8086 CPU core (see below). |
+| Vertical-retrace interrupt, TEST pin | Implemented, and checked by IBM's timing test. Required fixing an interrupt bug in the z8086 CPU core (see below). |
+| CPU speed | **8 MHz 8088 timing**: z8086 on a clock enable at 8.000 MHz with 4-clock byte bus cycles. IBM's diagnostic measures it: 2560 passes of its empty loop per frame (accepted range 2432-2736). |
 | CGA emulation, host side | B8000-BFFFF emulator RAM, 3D0-3DF register capture into PGC RAM, 3DA status: **implemented and tested in simulation**. |
 | CGA emulation, display side | **Works in simulation** for 40x25 and 80x25 text and 320x200 and 640x200 graphics: colours, blink, cursor, both CGA graphics palettes, the 400-line window. The firmware switches between CGA emulation and high-function display on request. |
-| Video timing from the PGC "state length memory" | Vertical timing follows the registers (480 active lines in high-function mode, 400 centred lines in CGA emulation); horizontal timing is fixed (the firmware's values give the same 640/820 pels in both modes). |
-| FPGA build, original board | **Fits and meets timing**: 5,709 / 7,680 logic cells (74%), 22 / 32 block RAMs, 105 / 107 I/O, 33.6 MHz achieved (nextpnr; icetime 31.8 MHz) vs 25 MHz required. |
-| FPGA build, HDMI board | **Fits and meets timing**: 5,757 / 7,680 logic cells (74%), 22 / 32 block RAMs, 105 / 107 I/O, 35.3 MHz achieved (icetime 33.8 MHz). |
+| Video timing from the PGC "state length memory" | Vertical timing follows the registers state by state, like the PGC's sequencer (480 active lines in high-function mode, 400 centred lines in CGA emulation); horizontal timing is fixed (the firmware's values give the same 640/820 pels in both modes). |
+| FPGA build, original board | **Fits and meets timing**: 5,633 / 7,680 logic cells (73%), 22 / 32 block RAMs, 105 / 107 I/O, 35.1 MHz achieved (nextpnr; icetime 33.4 MHz) vs 25 MHz required. |
+| FPGA build, HDMI board | **Fits and meets timing**: 5,696 / 7,680 logic cells (74%), 22 / 32 block RAMs, 105 / 107 I/O, 34.1 MHz achieved (icetime 32.9 MHz). |
 | TTL (RGBI) connector | Held idle (all low, no sync): the PGC's 30 kHz timing is unsafe for 15 kHz CGA monitors. See [Video outputs and monitor safety](#video-outputs-and-monitor-safety). |
 | Real hardware | **Not yet tested on a board.** |
-| IBM diagnostics | Not yet run. MAME's PGC emulation fails them; passing them is a goal. |
+| IBM diagnostics | **Pass (co-simulation).** The PGC test module of the IBM PC/XT diagnostics 2.08 runs on an emulated PC against the RTL and reports no error, with the CGA emulator jumper on and off. That covers all of its automatic tests, including the three 8088 programs it loads into the PGC (interrupt and video timing, LUT, display memory with write modes and nibble enables) and the emulator RAM bank test. See [IBM diagnostics](#ibm-diagnostics). MAME's PGC emulation fails this test. |
 
 ## Quick start
 
@@ -91,6 +92,7 @@ make -f pgc.mk run-sim SIM_ARGS="--cmd 'CA ' --cmd 'CLEARS 1 COLOR 14 CIRCLE 150
 make -f pgc.mk multiboot        # pgc_build/isavideo_pgc.binm: MDA70, MDA, CGA, PGC
 make -f pgc.mk prog             # write the multiboot image (iceprog)
 make -f pgc.mk prog-fw          # write the IBM firmware to flash offset 0xF0000
+make -f pgc.mk diag DIAG_IMG=/path/to/DIAG208.IMG   # IBM diagnostic, see below
 ```
 
 `multiboot` uses the original `Makefile` to build the three original images
@@ -281,8 +283,11 @@ hardware and the firmware reprograms the emulator from them.
   the PGC's own pel clock, and the CPU, SRAM and video all run on it.
 * **CPU**: [z8086](https://github.com/nand2mario/z8086) (an 8086 core that runs
   Intel's original microcode), wrapped so that each 16-bit access becomes one
-  or two 8-bit transfers like the real 8088. It runs about 3x the speed of the
-  original 8 MHz 8088, minus memory stalls.
+  or two 8-bit transfers like the real 8088. It runs at the original's speed:
+  a clock enable gives it 8 CPU clocks per 25 system clocks (8.000 MHz, the
+  PGC's CPUCLK), and every byte transferred takes at least 4 CPU clocks
+  (T1-T4), so instruction timing follows an 8 MHz 8088. IBM's diagnostic
+  checks this (unthrottled, the core ran its timing loop 2.2x too fast).
 * **SRAM** (single 8-bit, 10 ns): one-cycle reads, two-cycle writes, shared by
   the boot loader, the host, video refresh and the CPU, in that priority order
   (video jumps ahead of the CPU when its line fetch falls behind schedule).
@@ -328,7 +333,7 @@ firmware with `pgc_trace.py` and the RTL simulation:
 | 28000-2FFFF | 2KB RAM (stack at 2800:0800), mirrored; the host sees 28000-283FF at C6000 |
 | 30000 / 30001 | LUT write, index = A8-A1: even byte = R<<4 \| G, odd byte = B |
 | 32000 (even) | **MODE**: latches *address* bits A4-A1 = multi-pel write mode and A5 = BOARDEN (3200A and 32020-3203F are the same register) |
-| 32001 | control: bit 0 CPU BLANK (0 = CPU owns the LUT, display blanked), bits 2:1 nibble write enables, bits 5:4 / 7:6 CPU / display memory board select |
+| 32001 | control (NIBBLE): bit 0 CPU BLANK (0 = CPU owns the LUT, display blanked), bit 2 / bit 1 = high / low nibble write enable for CPU writes to display memory (6 after start-up), bits 5:4 / 7:6 CPU / display memory board select |
 | 34000 | emulator FUNCTION: b0 graphics, b1 EM0H (1 = high-function display, 0 = emulator), b2 CPU bank (16KB half), b3 attribute bit 7 = background intensity, b4 blink phase, b5 80-column dot rate |
 | 34001 / 34003 / 34005 / 34007 | emulator start address (high / low + displayed half) and cursor address (high / low), as byte addresses shifted left by one |
 | 36001 | emulator CURSOR: bit n = cursor on character scan lines 2n and 2n+1 (blink is done by the firmware) |
@@ -348,15 +353,18 @@ driven during INTA (so vector 40h-7Fh). The 8088 TEST pin is HSYNC.
 | C6000-C60FF | output FIFO (host to PGC); write pointer C6300, read pointer C6301 |
 | C6100-C61FF | input FIFO (PGC to host); C6302 / C6303 |
 | C6200-C62FF | error FIFO; C6304 / C6305; enable with C6308 |
-| C6306 / C6307 | cold / warm start flags |
+| C6306 / C6307 | cold / warm start flags: a non-zero C6306 makes the next vertical interrupt restart the firmware from its power-on self test (it clears C6306 again) |
+| C6309 / C630A | program upload: the IBM diagnostic sets C6309 = FF, starts its 8088 program through a command in the output FIFO, and reads the result from C630A once the PGC clears C6309 |
 | C630B | 1 if CGA emulation can be selected (emulator jumper on) |
 | C630C / C630D | display request / acknowledge: 1 = CGA emulation, 0 = high-function |
+| C630E / C630F | emulator RAM bank request / acknowledge: bit 1 = the 16KB half the host sees at B8000 (FUNCTION bit 2), set by the firmware's vertical interrupt |
 | C63D8-C63DF | host writes to 3D8-3DF (filled by hardware) |
 | C63E0-C63FF | host writes to the emulated 6845, at 0x3E0 + index (filled by hardware) |
 | C63F8 / C63F9 | firmware version (03 01 for the 1984 firmware) |
 | C63FB-C63FE | self test results: A5 (CPU), 5A (ROM low), 55 (ROM high), AA (RAM) |
+| C63FF | 50h halts the firmware (it spins with interrupts off), A0h then restarts it from the self test; the idle loop clears other values |
 | B8000-BFFFF | CGA emulator RAM, 16KB seen twice (switch 1 closed) |
-| 3D0-3DF | CGA registers (switch 1 closed): even 3D0-3D6 = 6845 index latch; odd 3D1-3D7 = 6845 data via RAM 0x3E0 + index; 3D8-3DF via RAM 0x3D8; 3DA = live status (bit 0 horizontal display inactive, bit 3 vertical blanking) |
+| 3D0-3DF | CGA registers (switch 1 closed), all readable: even 3D0-3D6 = RAM 0x3D0-0x3D6, and the byte also loads the 6845 index latch (on reads too); odd 3D1-3D7 = 6845 data via RAM 0x3E0 + index; 3D8-3DF via RAM 0x3D8; 3DA = live status (bit 0 horizontal display inactive, bit 3 vertical blanking) |
 
 The communication area is 1KB (the card forces A10 low for host accesses);
 switch 2 moves it to C6400. The PGC never interrupts the host and never masters
@@ -415,11 +423,43 @@ itself. Findings so far:
     states `64 2A 02 20 20 C8 64` (computed from the 6845 R4-R7): 400 active
     lines with 40 extra blank lines above and below, same frame and sync as
     high-function mode, so the monitor does not resync when switching.
-14. **Start-up takes about 0.32 s** (self test done after about 0.18 s,
-    then the firmware clears the screen and sets its display mode). A display
+14. **Start-up takes about 0.33 s** from power-up with the CPU at 8 MHz
+    (firmware copy 45 ms, self test done after about 0.30 s, then the
+    firmware clears the screen and sets its display mode). A display
     request written before that is overwritten by the firmware's own start-up
     value, so host software should send a command and wait for it to be
     consumed first.
+
+Found by running IBM's diagnostic against the design (see
+[IBM diagnostics](#ibm-diagnostics)):
+
+15. **Even CGA ports read back.** 3D0/3D2/3D4/3D6 land in the PGC's RAM at
+    0x3D0-0x3D6 like the other ports, besides loading the 6845 index latch.
+    IBM's emulator detection writes 55h/AAh to C63D4 and expects to read them
+    from port 3D4. The 6845 register test writes all 32 registers through
+    3D4/3D5 and reads them back (they are RAM 0x3E0-0x3FF, so register 31 is
+    the C63FF restart byte; the test halts the PGC first).
+16. **The CPU speed is part of the specification.** The timing test counts
+    the passes of an empty loop between two vertical interrupts and accepts
+    2432-2736, i.e. an 8 MHz 8088 within about 6%.
+17. **Vertical states take effect one by one.** The timing test loads three
+    different state tables and counts HSYNCs (with `WAIT`) between the first
+    two vertical interrupts after each load, expecting 464-544 (the tables
+    all total 508 lines). That only works if each state's length is read
+    when the state begins.
+18. **Nibble write enables.** NIBBLE (32001) bit 2 enables the high nibble
+    and bit 1 the low nibble of CPU writes to display memory: with bit 2 only,
+    writing 55h over FFh must read back 5Fh. The FPGA does a read-modify-write
+    per pel when one of them is off.
+19. **The write modes check out.** The display memory test writes pel 6 of a
+    line in six write modes and checks pels 0-19 against IBM's expected
+    patterns (mode 1: pels 4-7, 2: 4-6, 3: 6-7, 5: 0-19, 9: 0-7, 13: 4-19).
+    The bank x lane model above gives exactly these.
+20. **Restart and bank handshakes run in the vertical interrupt.** A
+    non-zero C6306 makes the interrupt handler jump to the power-on self
+    test; a C630E different from C630F makes it switch the emulator RAM half
+    (FUNCTION bit 2 = C630E bit 1) and copy C630E to C630F. Both need the
+    interrupt to be running.
 
 ### z8086 interrupt bug (found and fixed here)
 
@@ -435,6 +475,27 @@ single-instruction vectors without external interrupts, which is why it had not
 shown up. The fix (one condition) is part of `pgc_z8086.patch` and should be
 reported upstream.
 
+### z8086 CMP write-back bug (found and fixed here)
+
+IBM's diagnostic halts the PGC by writing 50h to C63FF, then restarts it by
+writing A0h. The firmware waits in `cmp byte [0x3FF],0A0h / jnz` (with
+interrupts off), and on the FPGA the A0h was sometimes lost. z8086 executes
+`CMP` (and `TEST`) with a memory operand as a read-modify-write: it writes the
+unchanged value back. The real 8086/8088 has no write cycle for them, which is
+why they are faster. That is harmless for private memory, but when the host
+writes the shared RAM between the CPU's read and its write-back, the host's
+value is overwritten. The patch suppresses the write for these instructions.
+
+### Speed (clock enable)
+
+z8086 runs one microcode step per clock and completes a bus cycle as soon as
+memory answers, so at 25 MHz it was about 2.2 times faster than the PGC's
+8 MHz 8088, and IBM's timing test failed. The patch adds a clock enable to
+the core (every register stage is gated by it). `pgc_cpu.v` drives it at
+8/25 of the system clock and holds `ready` so that each byte transfer takes at
+least four CPU clocks, like the 8088's T1-T4 (a word is two transfers). The
+measured loop count is within 1% of the window's centre.
+
 ## The CPU core and its patch
 
 `pgc.mk` clones [nand2mario/z8086](https://github.com/nand2mario/z8086) (Apache
@@ -444,7 +505,10 @@ and applies `pgc_z8086.patch`, which:
 1. replaces `return` statements in the `translate()` function with
    assignments, so Yosys can parse it (no functional change);
 2. adds a `test_n` input wired to the WAIT instruction's TEST condition;
-3. fixes the interrupt-entry prefetch-queue bug described above.
+3. fixes the interrupt-entry prefetch-queue bug described above;
+4. stops `CMP`/`TEST` with a memory operand from writing their operand back
+   (also above);
+5. adds a `ce` clock-enable input that gates every clocked block.
 
 The core's `ucode.hex` is Intel's original 8086 microcode. Its author flags its
 copyright status as the main limitation for broader use, so it is fetched at
@@ -458,8 +522,8 @@ as the original Makefile already does):
 | `cga_top` (original) | 970 / 7680 | 10 / 32 | 80 MHz |
 | `mda_top` (original) | 739 / 7680 | 8 / 32 | 100 MHz |
 | z8086 alone | 3,703 / 7680 | 3 / 32 | 34.5 MHz |
-| `pgc_top` (original board) | 5,709 / 7680 | 22 / 32 | 33.6 MHz (25 MHz needed) |
-| `pgc_top` with `-DPGC_HDMI` (HDMI board) | 5,757 / 7680 | 22 / 32 | 35.3 MHz |
+| `pgc_top` (original board) | 5,633 / 7680 | 22 / 32 | 35.1 MHz (25 MHz needed) |
+| `pgc_top` with `-DPGC_HDMI` (HDMI board) | 5,696 / 7680 | 22 / 32 | 34.1 MHz |
 
 The PGC does not fit the official 3,520-cell HX4K configuration; it relies on
 the full 7,680-cell array of the HX4K/HX8K die.
@@ -484,6 +548,7 @@ All new files; nothing original is modified (the original `README.md` is now
 | `verilog/pgc_mkfont.py` | builds the character generator from U25, or from the line-doubled `cga.hex` |
 | `verilog/pgc_sim.cpp` | Verilator testbench: SRAM, SPI flash, ISA host, frame grabber |
 | `verilog/pgc_trace.py` | firmware tracer on the unicorn CPU emulator |
+| `verilog/pgc_diag.py` | runs the IBM diagnostics' PGC test on the RTL (host PC on unicorn, PGC on Verilator) |
 | `verilog/pgc_z8086.patch` | patch applied to the fetched z8086 core |
 | `verilog/pgc.mk` | build, simulation, multiboot and programming targets |
 | `verilog/pgc.pcf` | `gremlin.pcf` plus the four SPI flash pins (67, 68, 70, 71) |
@@ -499,7 +564,7 @@ All new files; nothing original is modified (the original `README.md` is now
 1. an SPI flash model holds the firmware at 0xF0000; the core copies it into
    the SRAM model (about 1.1M cycles, 45 ms);
 2. the CPU boots; the testbench polls C63FB-C63FE through ISA memory reads
-   until the self test finishes (about 4.3M cycles, 170 ms);
+   until the self test finishes (about 7.5M cycles, 300 ms);
 3. it waits for the firmware's main loop (sends `CA ` and waits for it to be
    consumed); with `--emu` it turns the emulator jumper on and checks the CGA
    host path (B8000 RAM, 3D4/3D5/3D8/3D9 capture, 3DA); `--hf` asks for
@@ -514,10 +579,12 @@ Typical output:
 
 ```
 [   1117020] firmware loaded from flash, CPU released from reset
-[   4318428] self test C63FB..C63FE = A5 5A 55 AA  (expect A5 5A 55 AA)
-[   7887398] consumed (rp == wp == 03)
-[  11951272] consumed (rp == wp == 9A)
-framebuffer colours: 1:294271 10:11497 12:400 14:848 15:184
+[   7519836] self test C63FB..C63FE = A5 5A 55 AA  (expect A5 5A 55 AA)
+[   8120166] firmware initialized (version 03 01, display C630C/D = 01 01)
+[  12034486] firmware main loop running (FIFO drained)
+[  12044772] consumed (rp == wp == 06)
+[  15107250] consumed (rp == wp == 23)
+framebuffer colours: 1:306352 14:848
 RESULT: self-test PASS, CGA host path not tested, commands consumed
 ```
 
@@ -525,7 +592,10 @@ A simulated second of PGC time takes roughly 10 seconds. Debug aids:
 Verilator `-DPGC_TRACE_LUT` prints LUT writes; `PGC_SAMPLE_PC=1` prints a
 histogram of code fetch addresses while waiting for `--hf`;
 `PGC_TRAP=0x2830C` (with `PGC_TRAP_AFTER=cycles`) prints the bus history the
-first time the CPU writes an address.
+first time the CPU writes an address; `PGC_COUNT=addr` counts the CPU's bus
+cycles to an address per frame. `--server` turns the testbench into a bus
+model driven from stdin (memory and I/O cycles, run N clocks, address
+histogram, frame dump); `pgc_diag.py` uses it.
 
 `pgc_trace.py` runs the same firmware on the unicorn CPU emulator with the
 schematic memory map (or MAME's with `--mame-map`) and prints every hardware
@@ -538,6 +608,62 @@ python3 pgc_trace.py pgc_roms --irq --accel --log-f8 --cmd 'CA ' --cmd 'LUT 1,15
 python3 pgc_trace.py pgc_roms --irq --r38001 0x80 --cmd-at 150 --poke 0x30C=0 --watch 0x2830D
 ```
 
+## IBM diagnostics
+
+IBM's own test for the PGC is the module `US1PGC.DGS` on the diagnostics
+diskettes that came with the card (archived at
+[archive.org/details/ibm_pgc_disks](https://archive.org/details/ibm_pgc_disks):
+`DIAG208.IMG`, *Diagnostics* 2.08 for the PC/XT, and `DIAGA103.IMG`, the
+PC AT diagnostics 1.03; in that AT image the module's sectors read as
+blank, so the XT module is the one used here; it checks for an AT itself).
+It is IBM copyright and not in this repository.
+
+`pgc_diag.py` runs it against the RTL. The module (8088 code) runs on the
+unicorn CPU emulator as the host PC; every access it makes to the PGC
+(C6000-C67FF, B8000-BFFFF, ports 3D0-3DF) becomes an ISA bus cycle on the
+Verilator model, which runs the IBM firmware (`pgc_sim.cpp --server`). Host
+time advances the RTL by about what a 4.77 MHz 8088 would take, and the BIOS
+tick count (INT 1Ah) comes from simulated time, so the module's timeouts work
+as on a PC. Other ports read FFh (no expansion unit), and the diagnostics
+framework's services (INT 80h-94h: screen, keyboard, error log) are stubbed.
+The module is called like the framework does (entry 4Fh, AH = 1: run the
+tests without operator interaction) and returns AL = 0 when everything
+passed, else an error code.
+
+```bash
+pip install unicorn
+make -f pgc.mk sim pgc_build/pgc_fw.bin
+python3 pgc_diag.py --img DIAG208.IMG        # or --dgs US1PGC.DGS; --no-emu: jumper off
+```
+
+What it tests, and the results (about 20 s of PGC time, 4 minutes of
+simulation):
+
+| Module routine | Test | Result |
+|---|---|---|
+| 162h / 21Bh | detection: comm RAM at C6000 (55h/AAh), CGA emulator through C63D4 and port 3D4 | found, emulator yes (with switch 1) |
+| 533h | halts the PGC (C63FF = 50h), tests the comm RAM's address and data lines, restarts it (A0h), waits for the self test (C6306, C63FB = A5h) and the idle loop | pass |
+| 3A8h | comm RAM patterns (1KB), all 32 6845 registers through 3D4/3D5, RAM below 3D0 untouched, restart | pass |
+| 60Bh | power-on self test results C63FC-C63FE | pass |
+| 34Fh | *8088 program run on the PGC*: vertical interrupt within 20000 loops, HSYNCs per frame (464-544) and CPU loops per frame (2432-2736), for three timing tables | pass (508 lines, 2560 loops) |
+| 35Bh | *8088 program*: LUT data and address lines, all 256 entries, walking ones | pass |
+| 368h | *8088 program*: display memory data and address lines, all 512 lines x 640 pels with three patterns, six write modes, nibble enables (about 10 s) | pass |
+| 39Ch | emulator RAM at B8000: address lines, 16KB patterns in both halves, bank switch through C630E/C630F | pass (emulator only) |
+| 3A0h | high-function display test: sends IBM's test drawings through the command FIFO, for an operator to look at | commands consumed, no error (the picture is not judged) |
+| 3A4h | CGA emulator display test: draws through the diagnostics framework's screen services, for an operator to look at | returns no error, but with the framework stubbed it does not exercise the PGC; needs a real PC |
+
+Getting there needed the host-port fix and findings 15-20 above, the two
+z8086 fixes and the 8 MHz CPU timing. The 8088 programs reach the PGC through
+its command FIFO: the module copies each one, behind a short command header,
+to C6000, sets C6309 = FFh and the FIFO write pointer, and the firmware's
+command processor starts it. The programs report through C630A and jump back
+to the firmware (FFFF:0008).
+
+`--verbose` logs every framework call and the communication flags,
+`--log-cmds FILE` records the bus traffic (it can be replayed into the model),
+`--snap PREFIX` saves the final video frame, and `PGC_COUNT=0x280B4` (a
+`pgc_sim.cpp` debug aid) counts the timing test's loop passes per frame.
+
 ## To do / open questions
 
 * **CGA emulator details** from the transcription not yet modelled: the
@@ -547,17 +673,19 @@ python3 pgc_trace.py pgc_roms --irq --r38001 0x80 --cmd-at 150 --poke 0x30C=0 --
 * **Switching between emulator and high-function output** is done by EM0H;
   the exact gating on the card (HFGL / HUMPL / BOARDEN) is not fully traced.
 * **State length memory**: the horizontal states and the INIT preset are not
-  used yet; vertical timing follows the registers.
-* **Nibble write enables** (control bits 2:1) and the exact FPLA/FPLS
-  behaviour for multi-pel writes (modelled, not transcribed).
-* **IBM diagnostics**: run the PGC diagnostics from the IBM Advanced
-  Diagnostics disks; MAME fails with 3905 "cold start cycle power error".
+  used yet; vertical timing follows the registers state by state.
+* The exact FPLA/FPLS behaviour for multi-pel writes (modelled, not
+  transcribed; the six modes IBM tests match).
+* **IBM diagnostics on hardware**: they pass in co-simulation (MAME fails with
+  3905 "cold start cycle power error"). The interactive display tests need a
+  person and a real board.
 * **Real hardware**: SRAM write timing, flash read after configuration, VGA
   and HDMI monitor acceptance of 30.49 kHz, ISA timing on fast machines.
 * **Performance**: area fills are SRAM-write bound: measured 2.7M pels/s, so
-  a full-screen `CLEARS` takes about 113 ms (7 frames). Single-cycle writes or
-  a 50 MHz SRAM interface would roughly double it.
-* Report the z8086 interrupt bug upstream.
+  a full-screen `CLEARS` takes about 113 ms (7 frames); with the CPU at its
+  original 8 MHz, `CLEARS 1 COLOR 14 CIRCLE 150` is consumed in 122 ms.
+  How this compares with a real PGC is not measured yet.
+* Report the z8086 interrupt and CMP write-back bugs upstream.
 
 ## References
 

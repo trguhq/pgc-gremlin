@@ -17,6 +17,22 @@
 // Usage: Vpgc_core --fw pgc_fw.bin [--cmd "ascii commands"]... [--out prefix]
 //                  [--max-boot-cycles N] [--settle-frames N] [--progress N]
 //                  [--emu] [--hf] [--cga-mode 1|3|4|6]
+//        Vpgc_core --fw pgc_fw.bin --server [--emu]
+//
+// --server: after the firmware is loaded, take host bus cycles from stdin
+// (used by pgc_diag.py to run the IBM diagnostic against the RTL). One
+// command per line, numbers in hex; every command answers with one line
+// starting with '=' (other lines are log output):
+//   r ADDR ADV       advance ADV clocks, then a memory read   -> =VAL (-1: no response)
+//   w ADDR VAL ADV   advance ADV clocks, then a memory write  -> =
+//   i PORT ADV       advance, then an I/O read                -> =VAL
+//   o PORT VAL ADV   advance, then an I/O write               -> =
+//   t N              run N clocks                             -> =CYCLES
+//   c                                                         -> =CYCLES
+//   s PREFIX         save PREFIX_video.ppm and PREFIX_fb.pgm  -> =
+//   h N              run N clocks and list the CPU's busiest 16-byte
+//                    address ranges (log lines)               -> =
+//   q                quit
 //
 // This work is licensed under the Creative Commons Attribution-ShareAlike 4.0
 // International License, like the rest of the Graphics Gremlin.
@@ -131,11 +147,31 @@ static int ring_n = 0;
 static uint32_t last_ad = 0xFFFFFFFF;
 static uint64_t trap_after = 6000000;
 
+// PGC_COUNT=addr: count the CPU bus cycles to this address per video frame
+// (e.g. one instruction fetch per pass of a loop) and print the count at
+// every vertical sync.
+static uint32_t count_addr = 0xFFFFFFFF;
+static uint64_t count_n = 0;
+static uint32_t count_last = 0xFFFFFFFF;
+static bool count_vs = true;
+
 static void tick() {
     half(1);
     half(0);
     cycles++;
     video_sample();
+    if (count_addr != 0xFFFFFFFF) {
+        uint32_t ad = top->dbg_cpu_addr;
+        if (ad != count_last && ad == count_addr) count_n++;
+        count_last = ad;
+        bool vs = top->vsync;
+        if (!vs && count_vs && count_n) {
+            printf("[%10llu] count %05X: %llu\n", (unsigned long long)cycles, count_addr,
+                   (unsigned long long)count_n);
+            count_n = 0;
+        }
+        count_vs = vs;
+    }
     if (trap_addr != 0xFFFFFFFF && !trap_done && cycles > trap_after) {
         uint32_t ad = top->dbg_cpu_addr;
         if (ad != last_ad) {
@@ -185,6 +221,7 @@ static int isa_cycle(uint32_t a, bool io, bool wr, uint8_t d) {
 }
 
 static int memr(uint32_t a) { return isa_cycle(a, false, false, 0); }
+static int ior(uint32_t a) { return isa_cycle(a, true, false, 0); }
 static void memw(uint32_t a, uint8_t d) { isa_cycle(a, false, true, d); }
 static void iow(uint32_t a, uint8_t d) { isa_cycle(a, true, true, d); }
 
@@ -302,6 +339,53 @@ static void save_fb(const char *name) {
     fclose(f);
 }
 
+// ---------------------------------------------------------------- server
+static int serve() {
+    char line[512];
+    printf("=ready %llu\n", (unsigned long long)cycles);
+    fflush(stdout);
+    while (fgets(line, sizeof line, stdin)) {
+        char op = 0;
+        char arg[400] = {0};
+        unsigned long long x = 0, y = 0, z = 0;
+        int n = sscanf(line, " %c %llx %llx %llx", &op, &x, &y, &z);
+        if (n < 1) continue;
+        switch (op) {
+        case 'r': run(y); printf("=%d\n", memr((uint32_t)x)); break;
+        case 'i': run(y); printf("=%d\n", ior((uint32_t)x)); break;
+        case 'w': run(z); memw((uint32_t)x, (uint8_t)y); printf("=\n"); break;
+        case 'o': run(z); iow((uint32_t)x, (uint8_t)y); printf("=\n"); break;
+        case 't': run(x); printf("=%llu\n", (unsigned long long)cycles); break;
+        case 'c': printf("=%llu\n", (unsigned long long)cycles); break;
+        case 's':
+            sscanf(line, " %c %399s", &op, arg);
+            save_ppm((std::string(arg) + "_video.ppm").c_str(), vg.rgb);
+            save_fb((std::string(arg) + "_fb.pgm").c_str());
+            printf("=\n");
+            break;
+        case 'h': {
+            std::vector<uint64_t> hist(0x100000 / 16, 0);
+            for (unsigned long long k = 0; k < x; k++) {
+                run(1);
+                hist[(top->dbg_cpu_addr & 0xFFFFF) / 16]++;
+            }
+            std::vector<std::pair<uint64_t, int>> v;
+            for (int k = 0; k < (int)hist.size(); k++) if (hist[k]) v.push_back({hist[k], k});
+            std::sort(v.rbegin(), v.rend());
+            for (size_t k = 0; k < v.size() && k < 12; k++)
+                printf("  %05X-%05X %llu\n", v[k].second * 16, v[k].second * 16 + 15,
+                       (unsigned long long)v[k].first);
+            printf("=\n");
+            break;
+        }
+        case 'q': printf("=bye\n"); fflush(stdout); return 0;
+        default: printf("=?\n"); break;
+        }
+        fflush(stdout);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
     std::string fw = "pgc_fw.bin", out = "pgc_sim";
@@ -312,6 +396,7 @@ int main(int argc, char **argv) {
     bool hf = false;
     bool emu = false;
     int cga_mode = 0;
+    bool server = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--fw" && i + 1 < argc) fw = argv[++i];
@@ -322,6 +407,7 @@ int main(int argc, char **argv) {
         else if (a == "--progress" && i + 1 < argc) progress = atoi(argv[++i]);
         else if (a == "--hf") hf = true;
         else if (a == "--emu") emu = true;
+        else if (a == "--server") server = true;
         else if (a == "--cga-mode" && i + 1 < argc) { cga_mode = atoi(argv[++i]); emu = true; }
     }
 
@@ -333,6 +419,7 @@ int main(int argc, char **argv) {
 
     if (getenv("PGC_TRAP")) trap_addr = strtoul(getenv("PGC_TRAP"), 0, 0);
     if (getenv("PGC_TRAP_AFTER")) trap_after = strtoull(getenv("PGC_TRAP_AFTER"), 0, 0);
+    if (getenv("PGC_COUNT")) count_addr = strtoul(getenv("PGC_COUNT"), 0, 0);
     top = new Vpgc_core;
     bus_idle();
     top->bus_a = 0;
@@ -351,6 +438,12 @@ int main(int argc, char **argv) {
             printf("ERROR: SRAM firmware copy mismatch at %d\n", i);
             return 1;
         }
+    }
+    if (server) {
+        int r = serve();
+        top->final();
+        delete top;
+        return r;
     }
 
     // Self test: C63FB=A5 (CPU), C63FC=5A (ROM low), C63FD=55 (ROM high),
