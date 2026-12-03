@@ -22,8 +22,16 @@
 //                   display inactive, D3 = vertical blanking; D1/D2 float.
 //
 // Host strobes are asynchronous; they are synchronized to clk and the
-// access is performed early in the bus cycle. Reads of SRAM-backed memory
-// can optionally hold IOCHRDY (USE_BUS_WAIT).
+// access is performed early in the bus cycle. Like the real card (whose U8
+// FPLA pulls I/O CH RDY low for every host access), every access except the
+// 3DA status read holds IOCHRDY low until it is done: until the read data is
+// on the bus, or the write data has been taken (USE_BUS_WAIT = 1). That
+// makes the board independent of the PC's ISA clock and wait states: without
+// it, comm-area reads needed MEMR# to last about 200 ns, and a fast PC with
+// short 8-bit cycles read the previous byte. IOCHRDY goes low combinationally
+// as soon as a strobe for the board appears, and an access is taken by level
+// (once per strobe), so one that arrives while the sequencer is busy waits
+// instead of being missed. IOCHRDY is never held longer than about 2.5 us.
 //
 // This work is licensed under the Creative Commons Attribution-ShareAlike 4.0
 // International License, like the rest of the Graphics Gremlin.
@@ -92,19 +100,27 @@ module pgc_host #(
                      (io_readable & ~bus_ior_l);
 
     // ------------------------------------------------------------------
-    // Synchronizers and edge detection
+    // Synchronizers. An access is taken once per strobe: `seen` is set when
+    // the sequencer takes it and cleared once no strobe is active.
     // ------------------------------------------------------------------
-    reg [2:0] memr_s = 3'b111, memw_s = 3'b111, ior_s = 3'b111, iow_s = 3'b111;
+    reg [1:0] memr_s = 2'b11, memw_s = 2'b11, ior_s = 2'b11, iow_s = 2'b11;
     always @(posedge clk) begin
-        memr_s <= {memr_s[1:0], bus_memr_l};
-        memw_s <= {memw_s[1:0], bus_memw_l};
-        ior_s  <= {ior_s[1:0],  bus_ior_l};
-        iow_s  <= {iow_s[1:0],  bus_iow_l};
+        memr_s <= {memr_s[0], bus_memr_l};
+        memw_s <= {memw_s[0], bus_memw_l};
+        ior_s  <= {ior_s[0],  bus_ior_l};
+        iow_s  <= {iow_s[0],  bus_iow_l};
     end
-    wire memr_fall = memr_s[2] & ~memr_s[1];
-    wire memw_fall = memw_s[2] & ~memw_s[1];
-    wire ior_fall  = ior_s[2]  & ~ior_s[1];
-    wire iow_fall  = iow_s[2]  & ~iow_s[1];
+    reg seen = 1'b0;
+    wire no_strobe = memr_s[1] & memw_s[1] & ior_s[1] & iow_s[1];
+    wire take_memr = ~seen & ~memr_s[1];
+    wire take_memw = ~seen & ~memw_s[1];
+    wire take_ior  = ~seen & ~ior_s[1];
+    wire take_iow  = ~seen & ~iow_s[1];
+
+    // A strobe for the board, straight from the bus (3DA reads excluded:
+    // the status buffer answers at once, as on the card)
+    wire stb_board = ((mem_comm | mem_eram) & (~bus_memr_l | ~bus_memw_l)) |
+                     (io_cga & (~bus_iow_l | (~bus_ior_l & (bus_a[3:0] != 4'hA))));
 
     // ------------------------------------------------------------------
     // Access sequencer
@@ -123,8 +139,10 @@ module pgc_host #(
     reg is_write;
     reg [19:0] a_q;
     reg [4:0] crtc_index = 5'd0;
-    reg wait_hold = 1'b0;
+    reg wait_hold = 1'b0;           // the sequencer has an access in progress
     reg rd_even = 1'b0;             // read of 3D0/2/4/6: reload the index latch
+    reg [5:0] wait_cnt = 6'd0;      // IOCHRDY time limit
+    reg wait_abort = 1'b0;
 
     // Local RAM address of a 3Dx port
     function [10:0] io_ram_addr(input [3:0] a, input [4:0] idx);
@@ -136,16 +154,32 @@ module pgc_host #(
 
     wire [7:0] status_3da = {4'b1111, stat_vretrace, 2'b11, stat_retrace};
 
-    assign bus_rdy = (USE_BUS_WAIT != 0) ? ~wait_hold : 1'b1;
+    // IOCHRDY: low from the start of the strobe until the access is done
+    wire hold_bus = wait_hold | (stb_board & ~seen);
+    assign bus_rdy = (USE_BUS_WAIT != 0) ? ~(hold_bus & ~wait_abort) : 1'b1;
+
+    always @(posedge clk) begin
+        if (no_strobe) begin
+            wait_cnt <= 6'd0;
+            wait_abort <= 1'b0;
+        end else if (hold_bus & ~wait_abort) begin
+            wait_cnt <= wait_cnt + 6'd1;
+            if (wait_cnt == 6'd61)          // 2.5 us: give the bus back
+                wait_abort <= 1'b1;
+        end
+    end
 
     always @(posedge clk) begin
         comm_en <= 1'b0;
         comm_we <= 1'b0;
         host_wrote_comm <= 1'b0;
+        if (no_strobe)
+            seen <= 1'b0;
         if (reset) begin
             st <= S_IDLE;
             sram_req <= 1'b0;
             wait_hold <= 1'b0;
+            seen <= 1'b0;
         end else begin
             // Live status register for polling loops
             if (io_cga & ~bus_ior_l & (bus_a[3:0] == 4'hA))
@@ -154,7 +188,9 @@ module pgc_host #(
             case (st)
                 S_IDLE: begin
                     wait_hold <= 1'b0;
-                    if (memr_fall & (mem_comm | mem_eram)) begin
+                    if (take_memr & (mem_comm | mem_eram)) begin
+                        seen <= 1'b1;
+                        wait_hold <= 1'b1;
                         a_q <= bus_a;
                         is_write <= 1'b0;
                         if (mem_comm) begin
@@ -165,25 +201,30 @@ module pgc_host #(
                             sram_req <= 1'b1;
                             sram_we <= 1'b0;
                             sram_addr <= eram_addr;
-                            wait_hold <= 1'b1;
                             st <= S_SRAM;
                         end
-                    end else if (memw_fall & (mem_comm | mem_eram)) begin
+                    end else if (take_memw & (mem_comm | mem_eram)) begin
+                        seen <= 1'b1;
+                        wait_hold <= 1'b1;
                         a_q <= bus_a;
                         is_write <= 1'b1;
                         kind <= mem_comm ? K_COMM : K_ERAM;
                         comm_addr <= comm_off;
                         wdelay <= 2'd2;
                         st <= S_WDELAY;
-                    end else if (ior_fall & io_readable) begin
+                    end else if (take_ior & io_readable) begin
+                        seen <= 1'b1;
                         a_q <= bus_a;
                         if (bus_a[3:0] != 4'hA) begin
+                            wait_hold <= 1'b1;
                             comm_en <= 1'b1;
                             comm_addr <= io_ram_addr(bus_a[3:0], crtc_index);
                             rd_even <= ~bus_a[3] & ~bus_a[0];
                             st <= S_COMM_RD;
                         end
-                    end else if (iow_fall & io_cga) begin
+                    end else if (take_iow & io_cga) begin
+                        seen <= 1'b1;
+                        wait_hold <= 1'b1;
                         a_q <= bus_a;
                         is_write <= 1'b1;
                         kind <= K_IO;
@@ -193,7 +234,8 @@ module pgc_host #(
                 end
                 S_WDELAY: begin
                     // ISA write data is valid shortly after the strobe; wait
-                    // a couple of cycles beyond synchronization, then latch.
+                    // a couple of cycles beyond synchronization, then latch
+                    // (IOCHRDY keeps the strobe and data there meanwhile).
                     if (wdelay != 2'd0) begin
                         wdelay <= wdelay - 2'd1;
                     end else begin
@@ -203,6 +245,7 @@ module pgc_host #(
                                 comm_we <= 1'b1;
                                 comm_wdata <= bus_din;
                                 host_wrote_comm <= 1'b1;
+                                wait_hold <= 1'b0;
                                 st <= S_IDLE;
                             end
                             K_ERAM: begin
@@ -219,6 +262,7 @@ module pgc_host #(
                                 comm_addr <= io_ram_addr(a_q[3:0], crtc_index);
                                 if (a_q[3] == 1'b0 && a_q[0] == 1'b0)
                                     crtc_index <= bus_din[4:0];     // 6845 index
+                                wait_hold <= 1'b0;
                                 st <= S_IDLE;
                             end
                         endcase
@@ -234,11 +278,14 @@ module pgc_host #(
                     if (rd_even)
                         crtc_index <= comm_rdata[4:0];
                     rd_even <= 1'b0;
+                    wait_hold <= 1'b0;
                     st <= S_IDLE;
                 end
                 S_SRAM: begin
                     if (sram_gnt) begin
                         sram_req <= 1'b0;
+                        if (is_write)
+                            wait_hold <= 1'b0;
                         st <= is_write ? S_IDLE : S_SRAM_RD;
                     end
                 end

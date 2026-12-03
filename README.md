@@ -46,8 +46,8 @@ Work in progress. As of this commit:
 | CGA emulation, host side | B8000-BFFFF emulator RAM, 3D0-3DF register capture into PGC RAM, 3DA status: **implemented and tested in simulation**. |
 | CGA emulation, display side | **Works in simulation** for 40x25 and 80x25 text and 320x200 and 640x200 graphics: colours, blink, cursor, both CGA graphics palettes, the 400-line window. The firmware switches between CGA emulation and high-function display on request. |
 | Video timing from the PGC "state length memory" | Vertical timing follows the registers state by state, like the PGC's sequencer (480 active lines in high-function mode, 400 centred lines in CGA emulation); horizontal timing is fixed (the firmware's values give the same 640/820 pels in both modes). |
-| FPGA build, original board | **Fits and meets timing**: 5,654 / 7,680 logic cells (73%), 22 / 32 block RAMs, 105 / 107 I/O, 35.3 MHz achieved (nextpnr; icetime 33.4 MHz) vs 25 MHz required. |
-| FPGA build, HDMI board | **Fits and meets timing**: 5,686 / 7,680 logic cells (74%), 22 / 32 block RAMs, 105 / 107 I/O, 34.2 MHz achieved (icetime 32.8 MHz). |
+| FPGA build, original board | **Fits and meets timing**: 5,618 / 7,680 logic cells (73%), 22 / 32 block RAMs, 105 / 107 I/O, 32.7 MHz achieved (nextpnr; icetime 31.4 MHz) vs 25 MHz required. |
+| FPGA build, HDMI board | **Fits and meets timing**: 5,710 / 7,680 logic cells (74%), 22 / 32 block RAMs, 105 / 107 I/O, 34.4 MHz achieved (icetime 33.0 MHz). |
 | TTL (RGBI) connector | Held idle (all low, no sync): the PGC's 30 kHz timing is unsafe for 15 kHz CGA monitors. See [Video outputs and monitor safety](#video-outputs-and-monitor-safety). |
 | Real hardware | **Not yet tested on a board.** |
 | IBM diagnostics | **Pass (co-simulation).** The PGC test module of the IBM PC/XT diagnostics 2.08 runs on an emulated PC against the RTL and reports no error, with the CGA emulator jumper on and off. That covers all of its automatic tests, including the three 8088 programs it loads into the PGC (interrupt and video timing, LUT, display memory with write modes and nibble enables) and the emulator RAM bank test. See [IBM diagnostics](#ibm-diagnostics). MAME's PGC emulation fails this test. |
@@ -208,6 +208,30 @@ used with a different top-level option (`-DPGC_HDMI`) and pin file
    ```
    The two bytes at C6300/C6301 should both read `0C` once the PGC has
    consumed the command, and the VGA monitor should change colour.
+
+### Setting up the PC
+
+These apply to the real IBM card as much as to this one (PGCIMG's
+[hardware notes](https://github.com/trguhq/pgcimg/blob/main/hardware.md)
+describe them for the original):
+
+* **Turn off BIOS shadowing and caching** of C0000-C7FFF ("video BIOS shadow"
+  / "video BIOS cacheable"), and keep memory managers off the board's
+  addresses: C6000-C67FF for the communication area (EMM386 `X=C600-C67F`,
+  which covers both C6000 and C6400), and B8000-BFFFF when the CGA emulator
+  is on. Otherwise the PC reads a stale copy of the communication area or its
+  writes miss the board. A quick check in DEBUG: `-e c600:308 1` then
+  `-d c600:308 l1` must read back `01` (308h is the error enable flag, which
+  the PGC only reads); write `0` back afterwards.
+* **A PC reset does not reset the PGC** (on the real card, or here: the
+  ISA reset line is not used). Only a power cycle does, or the cold restart
+  flag: `-e c600:306 1` in DEBUG, or `pgcimg -r`. A board left showing a
+  picture then comes back on its text display.
+* **Leave the PGC time to start** after power-up: its self test and start-up
+  take about 0.3 s, which the PC's own POST normally covers.
+* [PGCIMG](https://github.com/trguhq/pgcimg) shows BMP, PNG and JPEG pictures
+  on a PGC from DOS and is a good first test once DEBUG works; it runs on
+  this design in simulation (see [Running DOS programs](#running-dos-programs-pgcimg)).
 
 ### Switches (PGC bitstream)
 
@@ -412,7 +436,7 @@ driven during INTA (so vector 40h-7Fh). The 8088 TEST pin is HSYNC.
 | C6000-C60FF | output FIFO (host to PGC); write pointer C6300, read pointer C6301 |
 | C6100-C61FF | input FIFO (PGC to host); C6302 / C6303 |
 | C6200-C62FF | error FIFO; C6304 / C6305; enable with C6308 |
-| C6306 / C6307 | cold / warm start flags: a non-zero C6306 makes the next vertical interrupt restart the firmware from its power-on self test (it clears C6306 again) |
+| C6306 / C6307 | cold / warm restart flags, both acted on in the next vertical interrupt: a non-zero C6306 restarts the firmware from its power-on self test (back to the emulator display if switch 1 is closed); a non-zero C6307 resets the command, reply and error FIFOs (300h-305h) and the command processor, and clears C6307 and C6309. Commands already sent are lost either way |
 | C6309 / C630A | program upload: the IBM diagnostic sets C6309 = FF, starts its 8088 program through a command in the output FIFO, and reads the result from C630A once the PGC clears C6309 |
 | C630B | 1 if CGA emulation can be selected (emulator jumper on) |
 | C630C / C630D | display request / acknowledge: 1 = CGA emulation, 0 = high-function |
@@ -428,6 +452,27 @@ driven during INTA (so vector 40h-7Fh). The 8088 TEST pin is HSYNC.
 The communication area is 1KB (the card forces A10 low for host accesses);
 the build option `COMM_ALT=1` moves it to C6400. The PGC never interrupts the host and never masters
 the bus, so the board's lack of an IRQ line does not matter.
+
+**Bus timing.** Like the real card, the board holds I/O CH RDY (IOCHRDY) low
+on every host access except the 3DA status read, from the start of the
+strobe until the read data is on the bus or the write has been taken
+(typically 200-300 ns), so it works with any ISA clock and wait-state setting.
+Before this, comm-area reads needed MEMR# to last about 200 ns, and the
+testbench showed a fast PC reading the previous byte with 120 ns strobes.
+IOCHRDY is never held longer than 2.5 us.
+
+Two differences from the IBM card, both in the host's favour:
+
+* On the IBM card the communication area is its 8088's own RAM, and every
+  host access holds that 8088 off its bus (HOLD) until the access ends, so a
+  PC polling back to back slows the PGC down. Here the RAM is dual-ported and
+  a host access costs the soft 8088 at most one clock.
+* PGCIMG's author found that the IBM card's host logic loses accesses that
+  follow the previous one too closely (a race with the 8088's hold
+  acknowledge, seen on a 386, not on an XT), so a write is lost or a read
+  returns rubbish. This board has no such race. Software that guards against
+  it, like PGCIMG with its spacing and read-back checks, still works and
+  simply never sees a failure.
 
 ## Findings from the logic diagrams and firmware
 
@@ -581,8 +626,8 @@ as the original Makefile already does):
 | `cga_top` (original) | 970 / 7680 | 10 / 32 | 80 MHz |
 | `mda_top` (original) | 739 / 7680 | 8 / 32 | 100 MHz |
 | z8086 alone | 3,703 / 7680 | 3 / 32 | 34.5 MHz |
-| `pgc_top` (original board) | 5,654 / 7680 | 22 / 32 | 35.3 MHz (25 MHz needed) |
-| `pgc_top` with `-DPGC_HDMI` (HDMI board) | 5,686 / 7680 | 22 / 32 | 34.2 MHz |
+| `pgc_top` (original board) | 5,618 / 7680 | 22 / 32 | 32.7 MHz (25 MHz needed) |
+| `pgc_top` with `-DPGC_HDMI` (HDMI board) | 5,710 / 7680 | 22 / 32 | 34.4 MHz |
 
 The PGC does not fit the official 3,520-cell HX4K configuration; it relies on
 the full 7,680-cell array of the HX4K/HX8K die.
@@ -608,6 +653,8 @@ All new files; nothing original is modified (the original `README.md` is now
 | `verilog/pgc_sim.cpp` | Verilator testbench: SRAM, SPI flash, ISA host, frame grabber |
 | `verilog/pgc_trace.py` | firmware tracer on the unicorn CPU emulator |
 | `verilog/pgc_diag.py` | runs the IBM diagnostics' PGC test on the RTL (host PC on unicorn, PGC on Verilator) |
+| `verilog/pgc_dos.py` | runs a DOS program (for example PGCIMG) on an emulated PC whose PGC is the RTL; DOS layer adapted from PGCIMG's `tests/ibmpgc.py` |
+| `verilog/pgc_cosim.py` | the Verilator model as an ISA bus target, shared by the two above |
 | `verilog/pgc_z8086.patch` | patch applied to the fetched z8086 core |
 | `verilog/pgc.mk` | build, simulation, multiboot and programming targets |
 | `verilog/pgc.pcf` | `gremlin.pcf` plus the four SPI flash pins (67, 68, 70, 71) |
@@ -725,6 +772,41 @@ to the firmware (FFFF:0008).
 `--snap PREFIX` saves the final video frame, and `PGC_COUNT=0x280B4` (a
 `pgc_sim.cpp` debug aid) counts the timing test's loop passes per frame.
 
+## Running DOS programs (PGCIMG)
+
+`pgc_dos.py` runs a DOS program on an emulated PC whose PGC is the RTL: the
+PC (real mode, on unicorn) gets a minimal DOS, the BIOS tick at 0040:006C
+and port 61h, and every access to the PGC is an ISA bus cycle on the
+Verilator model. Its DOS layer is adapted from
+[PGCIMG](https://github.com/trguhq/pgcimg)'s `tests/ibmpgc.py` (CC BY-SA 4.0),
+which runs PGCIMG on a Python model of the PGC; here the RTL takes the
+model's place. The first key the program waits for is pressed once the
+board has run its queued commands; `--out` saves the picture then and
+`--expect` compares it with a reference.
+
+```bash
+cd /dir/with/pgcimg.exe/and/pictures
+python3 /path/to/verilog/pgc_dos.py --emu --out shot --expect ref.ppm pgcimg.exe -v picture.bmp
+```
+
+Options: `--emu` (switch 1), `--turbo` (switch 2), `--mips N` for the PC's
+speed (default 5, a 386; 0.33 is an XT), `--seconds` (time limit);
+`PGC_STROBE=n` shortens the PC's ISA strobes to n clocks, as on a fast PC.
+
+PGCIMG 0.1.18 (its released `pgcimg.exe`) with 160x120 test pictures,
+compared with the screen its own emulated IBM PGC gives (same IBM firmware):
+
+| Run | Result |
+|---|---|
+| 256-colour BMP, 386-speed PC | finds the IBM PGC, 0 bus retries, picture identical at the PGC's 4-bit levels, text display restored |
+| 24-bit BMP (dithered), 386 | identical, 0 retries |
+| 24-bit BMP, 386 with 120 ns ISA strobes, overclocked 8088 | identical, 0 retries; PGCIMG never waits for the board |
+| 256-colour BMP, XT-speed PC | identical, 0 retries; 6.1 s, nearly all of it the XT itself sending rows (0.1 s waiting for the board) |
+
+At 8 MHz PGCIMG reports 0.3 s of its 0.6 s spent waiting for the board;
+its own emulated PGC, which runs the firmware at a fixed 0.7 instructions per
+microsecond, reports none.
+
 ## To do / open questions
 
 * **CGA emulator details** from the transcription not yet modelled: the
@@ -741,7 +823,10 @@ to the firmware (FFFF:0008).
   3905 "cold start cycle power error"). The interactive display tests need a
   person and a real board.
 * **Real hardware**: SRAM write timing, flash read after configuration, VGA
-  and HDMI monitor acceptance of 30.49 kHz, ISA timing on fast machines.
+  and HDMI monitor acceptance of 30.49 kHz, ISA timing on fast machines (the
+  board now holds IOCHRDY on every access, which the simulation checks down
+  to 40 ns strobes, but the IOCHRDY driver's timing on the board is not
+  measured).
 * **Performance**: area fills are SRAM-write bound: measured 2.7M pels/s, so
   a full-screen `CLEARS` takes about 113 ms (7 frames); with the CPU at its
   original 8 MHz, `CLEARS 1 COLOR 14 CIRCLE 150` is consumed in 122 ms.

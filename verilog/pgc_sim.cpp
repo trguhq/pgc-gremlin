@@ -25,11 +25,12 @@
 // --server: after the firmware is loaded, take host bus cycles from stdin
 // (used by pgc_diag.py to run the IBM diagnostic against the RTL). One
 // command per line, numbers in hex; every command answers with one line
-// starting with '=' (other lines are log output):
-//   r ADDR ADV       advance ADV clocks, then a memory read   -> =VAL (-1: no response)
-//   w ADDR VAL ADV   advance ADV clocks, then a memory write  -> =
-//   i PORT ADV       advance, then an I/O read                -> =VAL
-//   o PORT VAL ADV   advance, then an I/O write               -> =
+// starting with '=' (other lines are log output). Bus cycles also give the
+// clock count after the cycle:
+//   r ADDR ADV       advance ADV clocks, then a memory read   -> =VAL CYCLES (VAL -1: no response)
+//   w ADDR VAL ADV   advance ADV clocks, then a memory write  -> =CYCLES
+//   i PORT ADV       advance, then an I/O read                -> =VAL CYCLES
+//   o PORT VAL ADV   advance, then an I/O write               -> =CYCLES
 //   t N              run N clocks                             -> =CYCLES
 //   c                                                         -> =CYCLES
 //   s PREFIX         save PREFIX_video.ppm and PREFIX_fb.pgm  -> =
@@ -204,6 +205,12 @@ static void bus_idle() {
     top->bus_aen = 0;
 }
 
+// ISA strobe length in clocks before the host looks at IOCHRDY (15 = 600 ns,
+// a standard 8-bit cycle). PGC_STROBE=n shortens it, like a fast PC with
+// fewer wait states or a faster bus clock; the host then waits for IOCHRDY
+// and samples read data one clock after it is ready.
+static int isa_strobe = 15;
+
 static int isa_cycle(uint32_t a, bool io, bool wr, uint8_t d) {
     top->bus_a = a;
     top->bus_din = d;
@@ -213,7 +220,7 @@ static int isa_cycle(uint32_t a, bool io, bool wr, uint8_t d) {
     } else {
         if (wr) top->bus_memw_l = 0; else top->bus_memr_l = 0;
     }
-    run(15);                                // ~600 ns strobe
+    run(isa_strobe);
     int waits = 0;
     while (!top->bus_rdy && waits < 10000) { run(1); waits++; }
     run(1);
@@ -354,10 +361,14 @@ static int serve() {
         int n = sscanf(line, " %c %llx %llx %llx", &op, &x, &y, &z);
         if (n < 1) continue;
         switch (op) {
-        case 'r': run(y); printf("=%d\n", memr((uint32_t)x)); break;
-        case 'i': run(y); printf("=%d\n", ior((uint32_t)x)); break;
-        case 'w': run(z); memw((uint32_t)x, (uint8_t)y); printf("=\n"); break;
-        case 'o': run(z); iow((uint32_t)x, (uint8_t)y); printf("=\n"); break;
+        case 'r': { run(y); int v = memr((uint32_t)x);
+                    printf("=%d %llu\n", v, (unsigned long long)cycles); break; }
+        case 'i': { run(y); int v = ior((uint32_t)x);
+                    printf("=%d %llu\n", v, (unsigned long long)cycles); break; }
+        case 'w': run(z); memw((uint32_t)x, (uint8_t)y);
+                  printf("=%llu\n", (unsigned long long)cycles); break;
+        case 'o': run(z); iow((uint32_t)x, (uint8_t)y);
+                  printf("=%llu\n", (unsigned long long)cycles); break;
         case 't': run(x); printf("=%llu\n", (unsigned long long)cycles); break;
         case 'c': printf("=%llu\n", (unsigned long long)cycles); break;
         case 's':
@@ -425,6 +436,7 @@ int main(int argc, char **argv) {
     if (getenv("PGC_TRAP")) trap_addr = strtoul(getenv("PGC_TRAP"), 0, 0);
     if (getenv("PGC_TRAP_AFTER")) trap_after = strtoull(getenv("PGC_TRAP_AFTER"), 0, 0);
     if (getenv("PGC_COUNT")) count_addr = strtoul(getenv("PGC_COUNT"), 0, 0);
+    if (getenv("PGC_STROBE")) isa_strobe = atoi(getenv("PGC_STROBE"));
     top = new Vpgc_core;
     bus_idle();
     top->bus_a = 0;

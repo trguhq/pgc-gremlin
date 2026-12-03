@@ -2,3 +2,4 @@
 # The ROMs are IBM copyright: never commit them.
 pgc_build/
 pgc_roms/
+__pycache__/

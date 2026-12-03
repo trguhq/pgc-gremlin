@@ -47,7 +47,6 @@
 import argparse
 import os
 import struct
-import subprocess
 import sys
 import time
 
@@ -59,13 +58,15 @@ from unicorn.x86_const import (UC_X86_REG_AX, UC_X86_REG_BX, UC_X86_REG_CX, UC_X
                                UC_X86_REG_EFLAGS, UC_X86_INS_IN, UC_X86_INS_OUT)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)            # pgc_cosim.py (also under python -I)
+from pgc_cosim import Sim, CLK, CLK_PER_TICK, DEFAULT_SIM, DEFAULT_FW  # noqa: E402
 
 ap = argparse.ArgumentParser(description='Run the IBM PGC diagnostic against the RTL')
 src = ap.add_mutually_exclusive_group(required=True)
 src.add_argument('--dgs', help='US1PGC.DGS module file')
 src.add_argument('--img', help='diagnostics disk image (FAT12) holding US1PGC.DGS')
-ap.add_argument('--sim', default=os.path.join(HERE, 'pgc_build', 'obj_dir', 'Vpgc_core'))
-ap.add_argument('--fw', default=os.path.join(HERE, 'pgc_build', 'pgc_fw.bin'))
+ap.add_argument('--sim', default=DEFAULT_SIM)
+ap.add_argument('--fw', default=DEFAULT_FW)
 ap.add_argument('--no-emu', action='store_true', help='CGA emulator jumper off')
 ap.add_argument('--turbo', action='store_true',
                 help='overclocked 8088 (switch 2 closed); the timing test then fails with 0Eh')
@@ -80,10 +81,6 @@ ap.add_argument('--verbose', '-v', action='count', default=0)
 ap.add_argument('--snap', default=None, help='save the PGC video output at the end (prefix)')
 ap.add_argument('--log-cmds', default=None, help='record the simulator command stream to this file')
 a = ap.parse_args()
-
-CLK = 25_000_000
-TICK = 65536 / 1193182.0          # BIOS timer tick, seconds
-CLK_PER_TICK = CLK * TICK
 
 
 def fat12_file(img, name):
@@ -119,86 +116,9 @@ if dgs[3:40].find(b'PROFESSIONAL GRAPHICS') < 0:
 
 
 # ---------------------------------------------------------------- RTL
-class Sim:
-    def __init__(self):
-        cmd = [os.path.abspath(a.sim), '--fw', os.path.abspath(a.fw), '--server'] + \
-              ([] if a.no_emu else ['--emu']) + (['--turbo'] if a.turbo else [])
-        # run in the build directory: the model loads ucode.hex and
-        # pgc_font.hex from there
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  text=True, bufsize=1,
-                                  cwd=os.path.dirname(os.path.dirname(os.path.abspath(a.sim))))
-        self.pending = 0           # host time not yet given to the RTL (clocks)
-        self.cycles = 0
-        r = self._reply()
-        self.cycles = int(r.split()[1])
-
-    def _reply(self):
-        while True:
-            line = self.p.stdout.readline()
-            if not line:
-                raise SystemExit('simulator exited')
-            if line.startswith('='):
-                return line[1:].strip()
-            if a.verbose:
-                print('  rtl:', line.rstrip())
-
-    def _cmd(self, s):
-        self.p.stdin.write(s + '\n')
-        r = self._reply()
-        if cmdlog:
-            cmdlog.write('%s\t%s\n' % (s, r))
-        return r
-
-    def _adv(self):
-        n, self.pending = self.pending, 0
-        return n
-
-    def memr(self, addr):
-        v = int(self._cmd('r %x %x' % (addr, self._adv())))
-        return v & 0xFF if v >= 0 else 0xFF
-
-    def memw(self, addr, val):
-        self._cmd('w %x %x %x' % (addr, val, self._adv()))
-
-    def ior(self, port):
-        v = int(self._cmd('i %x %x' % (port, self._adv())))
-        return v & 0xFF if v >= 0 else 0xFF
-
-    def iow(self, port, val):
-        self._cmd('o %x %x %x' % (port, val, self._adv()))
-
-    def now(self):
-        self.cycles = int(self._cmd('t %x' % self._adv()))
-        return self.cycles
-
-    def run(self, n):
-        self.pending += n
-        return self.now()
-
-    def snap(self, prefix):
-        self._cmd('s ' + prefix)
-
-    def quit(self):
-        try:
-            self._cmd('q')
-        except SystemExit:
-            pass
-        self.p.wait()
-
-
-cmdlog = open(a.log_cmds, 'w') if a.log_cmds else None
-sim = Sim()
+sim = Sim(a.sim, a.fw, emu=not a.no_emu, turbo=a.turbo, verbose=a.verbose, cmdlog=a.log_cmds)
 t_wall = time.time()
-print('PGC firmware loaded; waiting for it to initialize')
-while sim.memr(0xC63F8) != 0x03:
-    sim.run(1_000_000)
-    if sim.cycles > 200_000_000:
-        raise SystemExit('firmware did not initialize')
-post = [sim.memr(0xC63FB + i) for i in range(4)]
-print('PGC initialized at %.3f s, self test C63FB-E = %s' %
-      (sim.cycles / CLK, ' '.join('%02X' % v for v in post)))
-sim.run(int(a.boot_settle * CLK))
+sim.boot(a.boot_settle)
 
 # ---------------------------------------------------------------- host PC
 SEG = 0x1000                       # where the module is loaded (offset 0)
